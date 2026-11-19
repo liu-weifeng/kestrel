@@ -16,7 +16,7 @@ use crate::detect::{DetectCfg, Detector};
 use crate::events::{Event, EventLog};
 use crate::registry::{ObjMeta, ObjState, Registry};
 use crate::rows::{self, AggRow, TierCfg};
-use crate::seg::{SegStats, SegStore, TierSpec};
+use crate::seg::{SealDone, SealJob, SegStats, SegStore, TierSpec};
 
 /// 服务端自己产生的事件的来源名。
 pub const SELF_SOURCE: &str = "kestreld";
@@ -629,6 +629,36 @@ impl Store {
         self.seg.window_counts()
     }
 
+    /// 取一个到期的封存任务（§5.1）。任务自带文件句柄，可以送到别的线程 `run()`，
+    /// 结果交回 [`Store::finish_seal`]。同一时间可以有多个任务在外面，但没必要。
+    pub fn next_seal(&mut self, now: u32) -> Option<SealJob> {
+        match self.seg.next_seal(now) {
+            Ok(job) => job,
+            Err(_) => {
+                self.stats.io_errors += 1;
+                None
+            }
+        }
+    }
+
+    pub fn finish_seal(&mut self, done: SealDone) -> io::Result<()> {
+        let r = self.seg.finish_seal(done);
+        if r.is_err() {
+            self.stats.io_errors += 1;
+        }
+        r
+    }
+
+    /// 当场封存所有到期的窗口（测试和离线工具用）。返回封存了几个。
+    pub fn seal_now(&mut self, now: u32) -> io::Result<usize> {
+        let mut n = 0;
+        while let Some(job) = self.seg.next_seal(now)? {
+            self.seg.finish_seal(job.run())?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
     /// 取出已被新段取代的旧日志清单。在发起 `syncfs` **之前**取，同步成功后调
     /// [`Store::remove_superseded`] 删掉；同步失败则 [`Store::restore_superseded`] 放回去。
     pub fn take_superseded(&mut self) -> Vec<PathBuf> {
@@ -1188,10 +1218,8 @@ impl Store {
                 self.stats.io_errors += 1;
             }
         }
-        // 段存储：删过期窗口、封存到期窗口。
-        if self.seg.maintain(now).is_err() {
-            self.stats.io_errors += 1;
-        }
+        // 段存储：删过期窗口。封存另走 next_seal / finish_seal（服务端放在后台线程做）。
+        self.seg.expire(now);
         if now.saturating_sub(self.last_gc) >= 3600 {
             self.last_gc = now;
             if self.events.gc(now, self.cfg.events_keep_days).is_err() {

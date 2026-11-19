@@ -9,6 +9,7 @@
 - 盘上格式（`seg.rs` 的块与段、`rows.rs` 的行、`cell.rs` 的单元、`burst.rs`、`events.rs`、`registry.rs` 的记录）改动要升对应的版本号或魔数，
   并说明旧文件怎么办。
 - `kestrel-store` 不开线程、不取系统时间：当前时间由调用方传入。新逻辑保持这一点，测试才能是确定的。
+  封存也一样：store 只给出 `next_seal` → `SealJob::run` → `finish_seal` 三步，线程由 `kestreld` 开；同一时间只能有一个封存任务在外面。
 - 落盘顺序「先原始层、后聚合层」是崩溃恢复（§5.5）的前提，不要改。
 - 封存后被取代的旧日志必须等下一次 `syncfs` 成功后才删（`take_superseded` → 同步 → `remove_superseded`），不要提前删。
 - `cargo build --release --examples` 不会重建 `kestreld`，要带 `--bins`。

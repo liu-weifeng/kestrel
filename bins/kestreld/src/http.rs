@@ -24,6 +24,9 @@ pub struct ServerInfo {
     pub sync_ms_max: u64,
     /// 周期维护（判失联、删过期窗口、封存）最慢一次花了多少毫秒。
     pub tick_ms_max: u64,
+    /// 后台封存最近一次、最慢一次花了多少毫秒（不占主循环）。
+    pub seal_ms_last: u64,
+    pub seal_ms_max: u64,
 }
 
 pub struct Request {
@@ -487,6 +490,8 @@ fn stats(store: &Store, info: &ServerInfo, now: u32) -> Vec<u8> {
             ("sync_ms_last", json::int(info.sync_ms_last)),
             ("sync_ms_max", json::int(info.sync_ms_max)),
             ("tick_ms_max", json::int(info.tick_ms_max)),
+            ("seal_ms_last", json::int(info.seal_ms_last)),
+            ("seal_ms_max", json::int(info.seal_ms_max)),
             ("rows_ok", json::int(st.rows_ok)),
             ("rows_dup", json::int(st.rows_dup)),
             ("rows_rejected", json::int(st.rows_rejected)),

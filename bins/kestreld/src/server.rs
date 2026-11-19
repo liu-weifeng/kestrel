@@ -3,6 +3,8 @@
 //! 落盘与确认（§3.4）：每 `flush_interval` 把 Store 写进文件，记下此刻每条接入连接
 //! 已收到的序号，交给同步线程做 `syncfs`；同步线程做完用 eventfd 通知，主循环再按
 //! 记下的序号回 ACK。`syncfs` 期间主循环照常收数。
+//!
+//! 封存（§5.1）：主循环只负责取任务和登记结果，读写文件在封存线程里做，同一时间只有一个任务。
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -10,12 +12,12 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kestrel_proto::{split_frame, Frame, MAX_FRAME};
-use kestrel_store::Store;
+use kestrel_store::{SealDone, SealJob, Store};
 
 use crate::config::Config;
 use crate::http::{self, ServerInfo};
@@ -29,6 +31,7 @@ static SYNC_FAILED: AtomicBool = AtomicBool::new(false);
 const TOKEN_INGEST: u64 = 0;
 const TOKEN_HTTP: u64 = 1;
 const TOKEN_SYNC: u64 = 2;
+const TOKEN_SEAL: u64 = 3;
 /// 连接的 token = (代号 << 32) | (槽位 + TOKEN_BASE)。
 const TOKEN_BASE: u64 = 16;
 
@@ -160,6 +163,12 @@ pub struct Server {
     sync_ms_last: u64,
     sync_ms_max: u64,
     tick_ms_max: u64,
+    seal_tx: Sender<SealJob>,
+    seal_rx: Receiver<SealDone>,
+    seal_efd: RawFd,
+    seal_busy: bool,
+    seal_ms_last: u64,
+    seal_ms_max: u64,
 }
 
 fn spawn_syncer(dir: File, efd: RawFd) -> io::Result<Sender<()>> {
@@ -175,6 +184,24 @@ fn spawn_syncer(dir: File, efd: RawFd) -> io::Result<Sender<()>> {
         }
     })?;
     Ok(tx)
+}
+
+/// 封存线程：收任务、执行、把结果送回并用 eventfd 叫醒主循环。
+fn spawn_sealer(efd: RawFd) -> io::Result<(Sender<SealJob>, Receiver<SealDone>)> {
+    let (job_tx, job_rx) = mpsc::channel::<SealJob>();
+    let (done_tx, done_rx) = mpsc::channel::<SealDone>();
+    thread::Builder::new().name("kestrel-seal".to_string()).spawn(move || {
+        while let Ok(job) = job_rx.recv() {
+            if done_tx.send(job.run()).is_err() {
+                break;
+            }
+            let one: u64 = 1;
+            unsafe {
+                libc::write(efd, &one as *const u64 as *const libc::c_void, 8);
+            }
+        }
+    })?;
+    Ok((job_tx, done_rx))
 }
 
 impl Server {
@@ -194,6 +221,9 @@ impl Server {
         ep.add(sync_efd, libc::EPOLLIN as u32, TOKEN_SYNC).map_err(io_err)?;
         let dir = File::open(&cfg.data).map_err(io_err)?;
         let sync_tx = spawn_syncer(dir, sync_efd).map_err(io_err)?;
+        let seal_efd = cvt(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) }).map_err(io_err)?;
+        ep.add(seal_efd, libc::EPOLLIN as u32, TOKEN_SEAL).map_err(io_err)?;
+        let (seal_tx, seal_rx) = spawn_sealer(seal_efd).map_err(io_err)?;
         Ok(Server {
             cfg,
             store,
@@ -222,6 +252,12 @@ impl Server {
             sync_ms_last: 0,
             sync_ms_max: 0,
             tick_ms_max: 0,
+            seal_tx,
+            seal_rx,
+            seal_efd,
+            seal_busy: false,
+            seal_ms_last: 0,
+            seal_ms_max: 0,
         })
     }
 
@@ -245,6 +281,7 @@ impl Server {
                     TOKEN_INGEST => self.accept(false, now),
                     TOKEN_HTTP => self.accept(true, now),
                     TOKEN_SYNC => self.sync_done(),
+                    TOKEN_SEAL => self.seal_done(),
                     t => self.conn_event(t, flags, now),
                 }
             }
@@ -364,6 +401,8 @@ impl Server {
             sync_ms_last: self.sync_ms_last,
             sync_ms_max: self.sync_ms_max,
             tick_ms_max: self.tick_ms_max,
+            seal_ms_last: self.seal_ms_last,
+            seal_ms_max: self.seal_ms_max,
         };
         let conn = match self.conns[idx].as_mut() {
             Some(c) => c,
@@ -553,11 +592,33 @@ impl Server {
         }
     }
 
+    /// 封存线程做完了一个任务：登记结果。
+    fn seal_done(&mut self) {
+        let mut v: u64 = 0;
+        unsafe {
+            libc::read(self.seal_efd, &mut v as *mut u64 as *mut libc::c_void, 8);
+        }
+        while let Ok(done) = self.seal_rx.try_recv() {
+            self.seal_ms_last = done.elapsed_ms;
+            self.seal_ms_max = self.seal_ms_max.max(done.elapsed_ms);
+            if let Err(e) = self.store.finish_seal(done) {
+                log!("seal failed: {}", e);
+            }
+            self.seal_busy = false;
+        }
+    }
+
     fn timers(&mut self, now: u32) {
         if now.saturating_sub(self.last_tick) >= 5 {
             self.last_tick = now;
             let began = Instant::now();
             self.store.tick(now);
+            if !self.seal_busy {
+                if let Some(job) = self.store.next_seal(now) {
+                    // 发不出去（线程没了）时任务被丢弃，冻结的日志要到重启才解冻；这种情况不该发生。
+                    self.seal_busy = self.seal_tx.send(job).is_ok();
+                }
+            }
             self.tick_ms_max = self.tick_ms_max.max(began.elapsed().as_millis() as u64);
             self.reap_idle(now);
             self.sessions.retain(|_, s| now.saturating_sub(s.last_seen) <= SESSION_KEEP);

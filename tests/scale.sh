@@ -76,7 +76,7 @@ echo "进程写入 $(echo "($(wbytes $SRV) - $W0) / $ELAPSED / 1024" | bc) KB/s�
 echo "落盘（写文件）最慢 $(stat_field flush_ms_max) ms，syncfs 最慢 $(stat_field sync_ms_max) ms"
 echo "被拒收的行 $(stat_field rows_rejected)，IO 错误 $(stat_field io_errors)，突发片段 $(stat_field bursts)，事件 $(stat_field events)"
 echo "hostpush：$(tail -1 "$DATA/hostpush.log")"
-echo "段存储：追加 $(( $(stat_field seg_bytes_appended) / 1048576 )) MB，封存 $(stat_field seg_seals) 次共重写 $(( $(stat_field seg_bytes_sealed) / 1048576 )) MB，现有窗口 $(stat_field seg_windows) 个（未封存 $(stat_field seg_windows_open) 个）；维护（含封存）最慢一次停顿 $(stat_field tick_ms_max) ms"
+echo "段存储：追加 $(( $(stat_field seg_bytes_appended) / 1048576 )) MB，封存 $(stat_field seg_seals) 次共重写 $(( $(stat_field seg_bytes_sealed) / 1048576 )) MB，现有窗口 $(stat_field seg_windows) 个（未封存 $(stat_field seg_windows_open) 个）；主循环里的维护最慢一次停顿 $(stat_field tick_ms_max) ms；后台封存最慢一次 $(stat_field seal_ms_max) ms"
 echo "文件：段存储 $(du -sh "$DATA/seg" | cut -f1)，事件日志 $(du -sh "$DATA/events" | cut -f1)，注册表 $(du -h "$DATA/registry.log" | cut -f1)"
 
 echo

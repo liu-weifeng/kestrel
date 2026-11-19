@@ -314,6 +314,7 @@ fn sealing_snapshots_and_restarts_keep_every_tier_consistent() {
         if i % 3 == 2 {
             s.flush_all(false, ts).unwrap();
             s.tick(ts);
+            s.seal_now(ts).unwrap();
             Store::remove_superseded(&s.take_superseded());
         }
         // 中途「崩溃」两次、正常重启一次。
@@ -330,7 +331,7 @@ fn sealing_snapshots_and_restarts_keep_every_tier_consistent() {
         }
     }
     let now = T0 + 10 * (total - 1);
-    assert!(s.seg_stats().seals >= 1 || s.seg_windows().0 > s.seg_windows().1, "应该已经有封存过的窗口");
+    assert!(s.seg_windows().0 > s.seg_windows().1, "应该已经有封存过的窗口");
 
     // 崩溃时丢掉的只是最后一次落盘之后的点（底层会重发，这里没有重发），其余都在。
     let raw = s.query_series(id, &["cpu".to_string()], T0, now, 600, Some(0), now).unwrap();

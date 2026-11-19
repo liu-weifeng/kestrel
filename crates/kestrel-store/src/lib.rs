@@ -25,7 +25,7 @@ pub use engine::{pick_tier, Col, PushError, Series, Stats, Store, StoreCfg, Stor
 pub use events::Event;
 pub use registry::{class_of, ObjMeta, ObjState};
 pub use rows::TierCfg;
-pub use seg::SegStats;
+pub use seg::{SealDone, SealJob, SegStats};
 
 #[cfg(test)]
 pub(crate) mod testutil {

@@ -6,7 +6,7 @@
 
 设计文档：[`../docs/kestrel-design.md`](../docs/kestrel-design.md)（代码注释里的 `§x.y` 指向它）。
 
-**状态：2026-11-19 在 10.8.1.195（Rust 1.93）上编译通过，50 个单测 / 集成测试和端到端脚本 `tests/e2e.sh`（20 项）全过。**
+**状态：2026-11-19 在 10.8.1.195（Rust 1.93）上编译通过，52 个单测 / 集成测试和端到端脚本 `tests/e2e.sh`（21 项）全过。**
 1 万对象 × 16 字段 × 10 秒的规模测试（`tests/scale.sh`，机械盘，45 分钟）也跑过：RSS 126 MB、CPU 0.6% 单核、
 落盘 0.38 MB/s（约为新数据的 2 倍，全部顺序写）、`syncfs` 一次 0.3–0.7 秒（有一次 2.0 秒）、
 封存在后台线程里做（一次约 0.7 秒），主循环在维护上最长停顿 3 ms、`kill -9` 后 9 秒恢复，详见设计文档 §12.1。
@@ -21,7 +21,7 @@
 | `crates/kestrel-proto` | 推送协议：帧编解码、指标集类型。无依赖 |
 | `crates/kestrel-store` | 存储引擎：分层文件、聚合单元、突发检测与片段、事件日志、注册表、`Store`。只用标准库 |
 | `crates/kestrel-client` | Rust SDK；`examples/hostpush.rs` 推本机 CPU / 内存 / 负载，可带模拟对象压规模 |
-| `bins/kestreld` | 服务端：epoll 主线程 + `syncfs` 线程 + 封存线程。依赖只有 libc |
+| `bins/kestreld` | 服务端：epoll 主线程 + `syncfs` 线程 + 封存线程 + 查询线程（默认 2 个）。依赖只有 libc |
 | `sdk/python/kestrel.py` | Python SDK，单文件，只用标准库 |
 | `sdk/c/kestrel.{h,c}` | C SDK，无线程，调用方定期调 `kst_poll()` |
 | `etc/` | 配置示例与 systemd 单元 |
@@ -35,6 +35,7 @@ cc -std=c11 -Wall -Wextra -c sdk/c/kestrel.c -o /tmp/kestrel.o
 tests/e2e.sh /data/kestrel-e2e  # 约 2.5 分钟：查询接口、kill -9 重启恢复、突发片段、失联、正常退出
 tests/scale.sh /data/kestrel-scale 10000 16 10 2700  # 约 50 分钟：规模；会持续写盘
 tests/longrange.sh /data/kestrel-lr  # 长范围查询的冷 / 热耗时；会丢页缓存，跑完删自己的数据
+tests/coldquery.sh /data/kestrel-cold  # 约 6 分钟：边收数边发冷查询，看主循环被占多久；会丢页缓存
 ```
 
 手工试：

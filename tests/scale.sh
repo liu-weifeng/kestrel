@@ -4,6 +4,7 @@
 #
 # 用法：tests/scale.sh [数据目录] [对象数] [字段数] [间隔秒] [运行秒数]
 # 默认：/tmp/kestrel-scale 10000 16 10 720。数据目录每次运行前清空。端口 17410 / 17411。
+# 环境变量 KESTRELD_ARGS 里的 键=值 原样传给 kestreld，例如 KESTRELD_ARGS="flush_interval=120"。
 set -u
 cd "$(dirname "$0")/.."
 DATA=${1:-/tmp/kestrel-scale}
@@ -31,11 +32,11 @@ dev_sectors(){ awk -v d="$DEV" '$3 == d {print $10}' /proc/diskstats; }
 timeit()     { curl -s -o /dev/null --max-time 60 -w '%{time_total} %{size_download}' "$1" | awk '{printf "%.1f ms, %d 字节", $1 * 1000, $2}'; }
 
 start_server() {
-    $BIN/kestreld --data "$DATA" --listen 127.0.0.1:$PORT --http 127.0.0.1:$HTTP >>"$DATA/kestreld.log" 2>&1 &
+    $BIN/kestreld --data "$DATA" --listen 127.0.0.1:$PORT --http 127.0.0.1:$HTTP ${KESTRELD_ARGS:-} >>"$DATA/kestreld.log" 2>&1 &
     SRV=$!
 }
 
-echo "== $N 个对象 × $F 个字段，间隔 ${IV}s，运行 ${DUR}s，数据目录 $DATA（设备 $DEV）"
+echo "== $N 个对象 × $F 个字段，间隔 ${IV}s，运行 ${DUR}s，数据目录 $DATA（设备 $DEV）${KESTRELD_ARGS:+，kestreld 参数：$KESTRELD_ARGS}"
 start_server
 sleep 1
 T_START=$(date +%s.%N)

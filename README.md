@@ -6,7 +6,8 @@
 
 设计文档：[`../docs/kestrel-design.md`](../docs/kestrel-design.md)（代码注释里的 `§x.y` 指向它）。
 
-**状态：框架代码已写完，未编译、未测试。** 只做过 Python SDK 的语法检查。
+**状态：2026-11-19 在 10.8.1.195（Rust 1.93）上编译通过，45 个单测 / 集成测试和端到端脚本 `tests/e2e.sh`（20 项）全过。**
+没测过的：1 万对象规模下的内存 / CPU / 落盘量；Python、C 两个 SDK 只过了语法 / 编译，没有对着服务端跑过。
 
 ## 布局
 
@@ -20,12 +21,18 @@
 | `sdk/c/kestrel.{h,c}` | C SDK，无线程，调用方定期调 `kst_poll()` |
 | `etc/` | 配置示例与 systemd 单元 |
 
-## 首次验证（到测试机上做）
+## 验证
 
 ```sh
-cargo build --release
-cargo test                      # 首次编译预期有类型 / 借用错误要修
-cc -Wall -Wextra -c sdk/c/kestrel.c -o /tmp/kestrel.o
+cargo build --release --examples
+cargo test
+cc -std=c11 -Wall -Wextra -c sdk/c/kestrel.c -o /tmp/kestrel.o
+tests/e2e.sh /data/kestrel-e2e  # 约 2.5 分钟：查询接口、kill -9 重启恢复、突发片段、失联、正常退出
+```
+
+手工试：
+
+```sh
 
 ./target/release/kestreld --data /tmp/kestrel-data flush_interval=5 &
 cargo run --release --example hostpush -- 127.0.0.1:7410 --interval 1 --objects 100
@@ -38,7 +45,7 @@ curl -s 'http://127.0.0.1:7411/api/v1/bursts?key=sim/0&data=0'
 curl -s 'http://127.0.0.1:7411/api/v1/events?from=-600'
 ```
 
-之后按设计文档 §12 的第 3–5 步：杀掉重启看重连与恢复、加负载看突发片段、1 万对象看资源。
+还没做的是设计文档 §12 第 5 步：1 万对象看资源。
 
 ## 接入一个服务
 

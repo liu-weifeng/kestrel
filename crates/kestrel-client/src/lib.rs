@@ -43,7 +43,9 @@ pub struct Options {
     /// 主机名；空则自动取本机主机名。
     pub host: String,
     pub token: String,
-    /// 未确认数据的缓冲上限（字节）。满了丢最旧的。
+    /// 未确认数据的缓冲上限（字节）。满了丢最旧的。默认 4 MiB。
+    /// 要装得下服务端一个落盘周期（默认 120 秒）再加同步时间的数据，每行约 `20 + 8 × 字段数` 字节；
+    /// 一个进程推上千个对象时要调大。
     pub max_buffer: usize,
 }
 
@@ -322,7 +324,7 @@ impl Client {
     }
 
     /// 等到所有已推的数据都被服务端确认（落盘），最多等 `timeout`。返回是否等到了。
-    /// 注意服务端每个落盘周期（默认 30 秒）才确认一次。
+    /// 注意服务端每个落盘周期（默认 120 秒）才确认一次。
     pub fn flush(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut st = self.inner.lock();

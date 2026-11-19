@@ -129,7 +129,11 @@ class Object(object):
 
 class Client(object):
     def __init__(self, addr, source, host=None, token="", max_buffer=4 << 20):
-        """addr 是 "主机:端口" 或 (主机, 端口)。启动后台线程后立即返回，连不上会一直重试。"""
+        """addr 是 "主机:端口" 或 (主机, 端口)。启动后台线程后立即返回，连不上会一直重试。
+
+        max_buffer 是未确认数据的缓冲上限（字节），要装得下服务端一个落盘周期（默认 120 秒）
+        再加同步时间的数据，每行约 20 + 8 × 字段数 字节；一个进程推上千个对象时要调大。
+        """
         if isinstance(addr, str):
             h, _, p = addr.rpartition(":")
             addr = (h or addr, int(p) if h else DEFAULT_PORT)
@@ -206,10 +210,10 @@ class Client(object):
         """推一条不属于任何对象的事件。"""
         self._push_event(OID_NONE, severity, code, text)
 
-    def flush(self, timeout=60.0):
+    def flush(self, timeout=300.0):
         """等到所有已推的数据都被服务端确认（落盘）。返回是否等到了。
 
-        服务端每个落盘周期（默认 30 秒）才确认一次。
+        服务端每个落盘周期（默认 120 秒）才确认一次。
         """
         deadline = time.time() + timeout
         with self._cv:

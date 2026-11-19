@@ -61,7 +61,7 @@ impl Default for StoreCfg {
                 TierCfg { step: 3600, slots: 2160 },
                 TierCfg { step: 86400, slots: 730 },
             ],
-            flush_interval: 30,
+            flush_interval: 120,
             partial_every: 10,
             max_skew: 120,
             min_ttl: 30,

@@ -57,7 +57,8 @@ typedef struct {
 /* 建立客户端。不立即连接，第一次 kst_poll() 时才连。token 可以为 NULL。失败返回 NULL。 */
 kst_client *kst_open(const char *host, int port, const char *source, const char *token);
 
-/* 未确认数据的缓冲上限（字节），默认 4 MiB。满了丢最旧的。 */
+/* 未确认数据的缓冲上限（字节），默认 4 MiB。满了丢最旧的。
+ * 要装得下服务端一个落盘周期（默认 120 秒）再加同步时间的数据，每行约 20 + 8 × 字段数 字节。 */
 void kst_set_max_buffer(kst_client *c, uint32_t bytes);
 
 /* 尽力把手头的数据发一次，然后关闭并释放。不等确认。 */

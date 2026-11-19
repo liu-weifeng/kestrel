@@ -22,7 +22,7 @@ pub mod seg;
 
 pub use burst::Segment;
 pub use detect::DetectCfg;
-pub use engine::{pick_tier, BurstQuery, Col, EventsQuery, PushError, Series, SeriesQuery, Stats, Store, StoreCfg, StoreError};
+pub use engine::{pick_tier, BurstQuery, ClassCfg, Col, EventsQuery, PushError, Series, SeriesQuery, Stats, Store, StoreCfg, StoreError};
 pub use events::Event;
 pub use registry::{class_of, ObjMeta, ObjState};
 pub use rows::TierCfg;

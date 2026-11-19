@@ -5,7 +5,7 @@
 use std::fs;
 
 use kestrel_proto::{DEFAULT_HTTP_PORT, DEFAULT_PORT};
-use kestrel_store::{StoreCfg, TierCfg};
+use kestrel_store::{ClassCfg, StoreCfg, TierCfg};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -48,6 +48,11 @@ pub const USAGE: &str = "\
   retire_after(86400) purge_after(2592000) events_keep_days(90)
   burst(on) burst_k(8) burst_window(60) burst_rel_floor(0.02) burst_quiet(6) burst_pre(12) burst_max_len(360)
   burst_file_max(262144) burst_keep_days(365) burst_half_life_days(30)
+    burst_file_max=0 不设上限；burst_keep_days=0 永久保留（有片段的对象退役后也不删）
+
+按类别（对象键里 / 之前的部分）覆盖保留设置，没写的项沿用全局的：
+  class.<类别>.raw_span  class.<类别>.tiers  class.<类别>.burst_file_max  class.<类别>.burst_keep_days
+  例：class.vmcpu.raw_span=21600  class.vmcpu.burst_keep_days=0
 ";
 
 fn num<T: std::str::FromStr>(key: &str, v: &str) -> Result<T, String> {
@@ -74,6 +79,9 @@ fn parse_tiers(v: &str) -> Result<Vec<TierCfg>, String> {
 
 impl Config {
     pub fn set(&mut self, key: &str, v: &str) -> Result<(), String> {
+        if let Some(rest) = key.strip_prefix("class.") {
+            return self.set_class(rest, key, v);
+        }
         let s = &mut self.store;
         match key {
             "data" => self.data = v.to_string(),
@@ -116,6 +124,27 @@ impl Config {
             "burst_keep_days" => s.burst_keep = num::<u32>(key, v)?.saturating_mul(86400),
             "burst_half_life_days" => s.burst_half_life = num::<u32>(key, v)?.saturating_mul(86400),
             _ => return Err(format!("unknown key '{}'", key)),
+        }
+        Ok(())
+    }
+
+    /// `class.<类别>.<项>`：按类别覆盖保留设置（§5.6）。类别名里可以有点，所以从右边拆。
+    fn set_class(&mut self, rest: &str, key: &str, v: &str) -> Result<(), String> {
+        let (class, item) = rest.rsplit_once('.').ok_or_else(|| format!("unknown key '{}'", key))?;
+        let pos = match self.store.classes.iter().position(|c| c.class == class) {
+            Some(p) => p,
+            None => {
+                self.store.classes.push(ClassCfg { class: class.to_string(), ..ClassCfg::default() });
+                self.store.classes.len() - 1
+            }
+        };
+        let c = &mut self.store.classes[pos];
+        match item {
+            "raw_span" => c.raw_span = Some(num(key, v)?),
+            "tiers" => c.tiers = Some(parse_tiers(v)?),
+            "burst_file_max" => c.burst_file_max = Some(num(key, v)?),
+            "burst_keep_days" => c.burst_keep = Some(num::<u32>(key, v)?.saturating_mul(86400)),
+            _ => return Err(format!("unknown key '{}' (class.<name>.raw_span|tiers|burst_file_max|burst_keep_days)", key)),
         }
         Ok(())
     }
@@ -199,5 +228,29 @@ mod tests {
         assert!(Config::from_args(&args(&["tiers=60:10,90:20"])).is_err());
         assert!(Config::from_args(&args(&["--data"])).is_err());
         assert!(Config::from_args(&args(&["--help"])).unwrap().is_none());
+    }
+
+    #[test]
+    fn class_overrides() {
+        let c = Config::from_args(&args(&[
+            "class.vm.cpu.raw_span=21600",
+            "class.vm.cpu.burst_keep_days=0",
+            "class.disk.tiers=60:10",
+            "class.disk.burst_file_max=0",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.store.classes.len(), 2);
+        assert_eq!(
+            c.store.classes[0],
+            ClassCfg { class: "vm.cpu".into(), raw_span: Some(21600), burst_keep: Some(0), ..ClassCfg::default() }
+        );
+        assert_eq!(c.store.classes[1].tiers, Some(vec![TierCfg { step: 60, slots: 10 }]));
+        assert_eq!(c.store.classes[1].burst_file_max, Some(0));
+        // 不认识的项、不合法的类别名、比恢复窗口还短的原始层保留期
+        assert!(Config::from_args(&args(&["class.vm.nope=1"])).is_err());
+        assert!(Config::from_args(&args(&["class.raw_span=7200"])).is_err());
+        assert!(Config::from_args(&args(&["class.a/b.raw_span=7200"])).is_err());
+        assert!(Config::from_args(&args(&["class.vm.raw_span=100"])).is_err());
     }
 }

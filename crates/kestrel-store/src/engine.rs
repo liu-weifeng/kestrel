@@ -5,7 +5,7 @@
 //! 第二步读文件，不碰 Store，调用方可以放到别的线程（§5.4、§8）。
 //! `flush_all` 只写文件，不做 `syncfs`，同步与确认由服务端安排（§3.4）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use crate::burst::{self, Segment};
 use crate::cell::Cell;
 use crate::detect::{DetectCfg, Detector};
 use crate::events::{Event, EventLog, EventQuery};
-use crate::registry::{ObjMeta, ObjState, Registry};
+use crate::registry::{class_of, ObjMeta, ObjState, Registry};
 use crate::rows::{self, AggRow, TierCfg};
 use crate::seg::{ReadPlan, SealDone, SealJob, SegStats, SegStore, TierSpec};
 
@@ -48,12 +48,99 @@ pub struct StoreCfg {
     pub events_keep_days: u32,
     pub burst_enabled: bool,
     pub detect: DetectCfg,
-    /// 每对象片段文件的上限（字节）。
+    /// 每对象片段文件的上限（字节）。0 = 不设上限。
     pub burst_file_max: u64,
-    /// 片段最长保留多久（秒）。
+    /// 片段最长保留多久（秒）。0 = 永久：不按年龄丢，而且有片段的对象退役后不删（§6.2）。
     pub burst_keep: u32,
     /// 片段重要度的半衰期（秒）。
     pub burst_half_life: u32,
+    /// 按类别覆盖保留设置（§5.6）。没写的项沿用上面全局的。
+    pub classes: Vec<ClassCfg>,
+}
+
+/// 一个类别（对象键里 `/` 之前的部分）的保留设置覆盖。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClassCfg {
+    pub class: String,
+    pub raw_span: Option<u32>,
+    pub tiers: Option<Vec<TierCfg>>,
+    pub burst_file_max: Option<u64>,
+    pub burst_keep: Option<u32>,
+}
+
+impl ClassCfg {
+    /// 改了原始层保留期或分层的类别有自己的一套段存储目录。
+    fn own_series(&self) -> bool {
+        self.raw_span.is_some() || self.tiers.is_some()
+    }
+}
+
+/// 一类对象实际用的保留设置：全局的，或某个类别覆盖之后的。
+#[derive(Clone, Debug)]
+struct Policy {
+    raw_span: u32,
+    tiers: Vec<TierCfg>,
+    /// 原始层在段存储里的层号。
+    raw_seg: usize,
+    /// 第 i 个聚合层在段存储里是第 `agg_seg + i` 层。
+    agg_seg: usize,
+    burst_file_max: u64,
+    burst_keep: u32,
+}
+
+impl Policy {
+    /// 这个间隔的对象用的聚合层 `(段存储里的层号, 步长, 保留时长)`，从细到粗：步长大于间隔的那些。
+    fn aggs_for(&self, interval: u32) -> Vec<(usize, u32, u64)> {
+        self.tiers
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.step > interval)
+            .map(|(i, t)| (self.agg_seg + i, t.step, t.span()))
+            .collect()
+    }
+}
+
+fn check_series(raw_span: u32, tiers: &[TierCfg], recover_window: u32) -> Result<(), String> {
+    if raw_span < 60 {
+        return Err("raw_span must be at least 60 seconds".into());
+    }
+    if tiers.len() > 15 {
+        return Err("at most 15 aggregate tiers".into());
+    }
+    let mut prev = 0u32;
+    for t in tiers {
+        if t.step == 0 || t.slots == 0 {
+            return Err("tier step and slots must be positive".into());
+        }
+        if prev != 0 && (t.step <= prev || t.step % prev != 0) {
+            return Err("each tier step must be a multiple of the previous one".into());
+        }
+        prev = t.step;
+    }
+    if recover_window >= raw_span {
+        return Err("raw_span must exceed flush_interval * (partial_every + 2)".into());
+    }
+    Ok(())
+}
+
+/// 往 `specs` 里加一套「原始层 + 各聚合层」，返回 `(原始层层号, 第一个聚合层层号)`。
+fn add_series(specs: &mut Vec<TierSpec>, prefix: &str, raw_span: u32, tiers: &[TierCfg], seg_rows: u32) -> (usize, usize) {
+    let raw_seg = specs.len();
+    specs.push(TierSpec {
+        name: format!("{}raw", prefix),
+        window: (raw_span / 8).max(60),
+        span: raw_span as u64,
+        seal: true,
+    });
+    for t in tiers {
+        specs.push(TierSpec {
+            name: format!("{}a{}", prefix, t.step),
+            window: t.step.saturating_mul(seg_rows),
+            span: t.span(),
+            seal: true,
+        });
+    }
+    (raw_seg, raw_seg + 1)
 }
 
 impl Default for StoreCfg {
@@ -80,39 +167,41 @@ impl Default for StoreCfg {
             burst_file_max: 256 * 1024,
             burst_keep: 365 * 86400,
             burst_half_life: 30 * 86400,
+            classes: Vec::new(),
         }
     }
 }
 
 impl StoreCfg {
     pub fn validate(&self) -> Result<(), String> {
-        if self.raw_span < 60 {
-            return Err("raw_span must be at least 60 seconds".into());
-        }
         if self.seg_rows == 0 {
             return Err("seg_rows must be positive".into());
         }
         if self.flush_interval == 0 || self.partial_every == 0 {
             return Err("flush_interval and partial_every must be positive".into());
         }
-        if self.tiers.len() > 15 {
-            return Err("at most 15 aggregate tiers".into());
-        }
-        let mut prev = 0u32;
-        for t in &self.tiers {
-            if t.step == 0 || t.slots == 0 {
-                return Err("tier step and slots must be positive".into());
-            }
-            if prev != 0 && (t.step <= prev || t.step % prev != 0) {
-                return Err("each tier step must be a multiple of the previous one".into());
-            }
-            prev = t.step;
-        }
-        if self.recover_window() >= self.raw_span {
-            return Err("raw_span must exceed flush_interval * (partial_every + 2)".into());
-        }
+        check_series(self.raw_span, &self.tiers, self.recover_window())?;
         if self.detect.window < 2 || self.detect.quiet == 0 || self.detect.max_len == 0 {
             return Err("bad burst detector settings".into());
+        }
+        for (i, c) in self.classes.iter().enumerate() {
+            let ok_name = !c.class.is_empty()
+                && c.class.len() <= 64
+                && c.class != "."
+                && c.class != ".."
+                && c.class.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.');
+            if !ok_name {
+                return Err(format!("class '{}': name must be 1..=64 of letters, digits, '_', '-', '.'", c.class));
+            }
+            if self.classes[..i].iter().any(|o| o.class == c.class) {
+                return Err(format!("class '{}' configured twice", c.class));
+            }
+            check_series(
+                c.raw_span.unwrap_or(self.raw_span),
+                c.tiers.as_deref().unwrap_or(&self.tiers),
+                self.recover_window(),
+            )
+            .map_err(|e| format!("class '{}': {}", c.class, e))?;
         }
         Ok(())
     }
@@ -132,20 +221,42 @@ impl StoreCfg {
         (0..self.tiers.len()).filter(|i| self.tiers[*i].step > interval).collect()
     }
 
-    /// 段存储各层的规格：0 = 原始层，`1 + i` = 第 i 个聚合层，最后一个 = 快照层。
-    fn seg_specs(&self) -> Vec<TierSpec> {
-        let mut v = vec![TierSpec { name: "raw".into(), window: self.raw_window(), span: self.raw_span as u64, seal: true }];
-        for t in &self.tiers {
-            v.push(TierSpec {
-                name: format!("a{}", t.step),
-                window: t.step.saturating_mul(self.seg_rows),
-                span: t.span(),
-                seal: true,
+    /// 段存储各层的规格，以及各类对象用哪几层。全局设置的那一套在最前面（目录 `raw`、`a<步长>`），
+    /// 然后是每个改了原始层保留期或分层的类别自己的一套（目录 `class/<类别>/…`），最后是所有对象共用的快照层。
+    /// 返回 `(规格, 策略, 类别 → 策略下标)`，策略 0 是全局的。
+    fn layout(&self) -> (Vec<TierSpec>, Vec<Policy>, HashMap<String, usize>) {
+        let mut specs = Vec::new();
+        let (raw_seg, agg_seg) = add_series(&mut specs, "", self.raw_span, &self.tiers, self.seg_rows);
+        let mut policies = vec![Policy {
+            raw_span: self.raw_span,
+            tiers: self.tiers.clone(),
+            raw_seg,
+            agg_seg,
+            burst_file_max: self.burst_file_max,
+            burst_keep: self.burst_keep,
+        }];
+        let mut by_class = HashMap::new();
+        for c in &self.classes {
+            let raw_span = c.raw_span.unwrap_or(self.raw_span);
+            let tiers = c.tiers.clone().unwrap_or_else(|| self.tiers.clone());
+            let (raw_seg, agg_seg) = if c.own_series() {
+                add_series(&mut specs, &format!("class/{}/", c.class), raw_span, &tiers, self.seg_rows)
+            } else {
+                (raw_seg, agg_seg)
+            };
+            by_class.insert(c.class.clone(), policies.len());
+            policies.push(Policy {
+                raw_span,
+                tiers,
+                raw_seg,
+                agg_seg,
+                burst_file_max: c.burst_file_max.unwrap_or(self.burst_file_max),
+                burst_keep: c.burst_keep.unwrap_or(self.burst_keep),
             });
         }
         let w = self.recover_window();
-        v.push(TierSpec { name: "open".into(), window: w, span: 2 * w as u64, seal: false });
-        v
+        specs.push(TierSpec { name: "open".into(), window: w, span: 2 * w as u64, seal: false });
+        (specs, policies, by_class)
     }
 
     fn default_ttl(&self, interval: u32) -> u32 {
@@ -316,8 +427,7 @@ pub struct BurstQuery {
 
 impl BurstQuery {
     pub fn run(self) -> Result<Vec<Segment>, StoreError> {
-        let mut segs = burst::read_all(&self.path)?;
-        segs.retain(|s| s.t_end >= self.from && s.t_start <= self.to);
+        let mut segs = burst::read_range(&self.path, self.from, self.to)?;
         segs.sort_by_key(|s| s.t_start);
         Ok(segs)
     }
@@ -394,7 +504,10 @@ struct BurstOpen {
 struct LiveObj {
     burst_path: PathBuf,
     interval: u32,
-    /// 这个对象用的聚合层：`cfg.tiers` 的下标，从细到粗。
+    /// 原始层在段存储里的层号、保留时长（随类别不同，§5.6）。
+    raw_tier: usize,
+    raw_span: u32,
+    /// 这个对象用的聚合层在段存储里的层号，从细到粗。
     tiers: Vec<usize>,
     /// 各聚合层的步长，与 `tiers` 对应。
     steps: Vec<u32>,
@@ -415,6 +528,11 @@ struct LiveObj {
     ctr: Vec<Option<(u64, u32)>>,
     prev_state: Vec<Option<u32>>,
     burst: Option<BurstOpen>,
+    /// 片段文件的上限与保留期（0 = 不限 / 永久）。
+    burst_file_max: u64,
+    burst_keep: u32,
+    /// 不设上限但有保留期时，文件长到这么大才去清一次过期片段。
+    burst_check: u64,
     /// 最新一行的值。
     latest: Vec<f64>,
     flushes: u32,
@@ -480,7 +598,7 @@ fn flush_obj(seg: &mut SegStore, id: u64, o: &mut LiveObj, mode: FlushMode, now:
         for (ts, vals) in &o.pending {
             rows::encode_raw(*ts, vals, nf, &mut buf);
         }
-        seg.append(0, id, rows::raw_size(nf), &buf, now)?;
+        seg.append(o.raw_tier, id, rows::raw_size(nf), &buf, now)?;
         o.pending.clear();
     }
     if !o.closed.is_empty() {
@@ -492,7 +610,7 @@ fn flush_obj(seg: &mut SegStore, id: u64, o: &mut LiveObj, mode: FlushMode, now:
                 }
             }
             if !buf.is_empty() {
-                seg.append(1 + o.tiers[k], id, rows::agg_size(nf), &buf, now)?;
+                seg.append(o.tiers[k], id, rows::agg_size(nf), &buf, now)?;
             }
         }
         o.closed.clear();
@@ -519,7 +637,7 @@ fn flush_obj(seg: &mut SegStore, id: u64, o: &mut LiveObj, mode: FlushMode, now:
                 if o.accs[k].has_data() && o.accs[k].dirty_tier {
                     let mut buf = Vec::new();
                     rows::encode_agg(&o.accs[k].to_row(), nf, &mut buf);
-                    seg.append(1 + o.tiers[k], id, rows::agg_size(nf), &buf, now)?;
+                    seg.append(o.tiers[k], id, rows::agg_size(nf), &buf, now)?;
                 }
                 o.accs[k].dirty_snap = false;
                 o.accs[k].dirty_tier = false;
@@ -529,16 +647,17 @@ fn flush_obj(seg: &mut SegStore, id: u64, o: &mut LiveObj, mode: FlushMode, now:
     Ok(())
 }
 
-fn read_raw(seg: &SegStore, id: u64, nf: usize, from: u32, to: u32) -> io::Result<Vec<(u32, Vec<f64>)>> {
+/// `tier` 是原始层在段存储里的层号。
+fn read_raw(seg: &SegStore, tier: usize, id: u64, nf: usize, from: u32, to: u32) -> io::Result<Vec<(u32, Vec<f64>)>> {
     let rs = rows::raw_size(nf);
-    let (_, bytes) = seg.read(0, id, Some(rs), from, to)?;
+    let (_, bytes) = seg.read(tier, id, Some(rs), from, to)?;
     Ok(bytes.chunks_exact(rs).map(|r| rows::decode_raw(r, nf)).collect())
 }
 
-/// 聚合层里桶起点在 `[from 所在的桶, to]` 之间的行。`ci` 是 `cfg.tiers` 的下标。
-fn read_agg(seg: &SegStore, id: u64, nf: usize, ci: usize, step: u32, from: u32, to: u32) -> io::Result<Vec<AggRow>> {
+/// 聚合层里桶起点在 `[from 所在的桶, to]` 之间的行。`tier` 是这一层在段存储里的层号。
+fn read_agg(seg: &SegStore, id: u64, nf: usize, tier: usize, step: u32, from: u32, to: u32) -> io::Result<Vec<AggRow>> {
     let rs = rows::agg_size(nf);
-    let (_, bytes) = seg.read(1 + ci, id, Some(rs), from - from % step, to)?;
+    let (_, bytes) = seg.read(tier, id, Some(rs), from - from % step, to)?;
     Ok(bytes.chunks_exact(rs).map(|r| rows::decode_agg(r, nf)).collect())
 }
 
@@ -547,12 +666,12 @@ fn load_bucket(
     seg: &SegStore,
     id: u64,
     nf: usize,
-    ci: usize,
+    tier: usize,
     step: u32,
     b: u32,
     snap: &[(u32, AggRow)],
 ) -> io::Result<Acc> {
-    let tier_row = read_agg(seg, id, nf, ci, step, b, b)?.into_iter().find(|r| r.t == b);
+    let tier_row = read_agg(seg, id, nf, tier, step, b, b)?.into_iter().find(|r| r.t == b);
     let snap_row = snap.iter().find(|(s, r)| *s == step && r.t == b).map(|(_, r)| r.clone());
     Ok(match (tier_row, snap_row) {
         (Some(t), Some(s)) => {
@@ -578,7 +697,7 @@ fn recover(seg: &SegStore, id: u64, o: &mut LiveObj, cfg: &StoreCfg, now: u32) -
         },
         None => Vec::new(),
     };
-    let last = seg.last_row(0, id, now.saturating_add(cfg.max_skew))?;
+    let last = seg.last_row(o.raw_tier, id, now.saturating_add(cfg.max_skew))?;
     let l = match last {
         Some(row) if row.len() == rows::raw_size(nf) => rows::row_ts(&row),
         _ => {
@@ -597,7 +716,7 @@ fn recover(seg: &SegStore, id: u64, o: &mut LiveObj, cfg: &StoreCfg, now: u32) -
     };
     o.last_ts = l;
     let from = l.saturating_sub(cfg.recover_window());
-    let raws = read_raw(seg, id, nf, from, l)?;
+    let raws = read_raw(seg, o.raw_tier, id, nf, from, l)?;
     for k in 0..o.accs.len() {
         let step = o.steps[k];
         let b_last = l - l % step;
@@ -681,6 +800,12 @@ pub struct Store {
     stats: Stats,
     last_gc: u32,
     opened: u32,
+    /// 各类对象的保留设置；0 是全局的。
+    policies: Vec<Policy>,
+    /// 类别 → `policies` 的下标；不在里面的用 0。
+    by_class: HashMap<String, usize>,
+    /// 片段永久保留、且确实有片段文件的退役对象：到了删除期限也留着（§6.2）。
+    kept: HashSet<u64>,
 }
 
 impl Store {
@@ -689,7 +814,8 @@ impl Store {
         fs::create_dir_all(dir.join("obj"))?;
         let reg = Registry::open(&dir.join("registry.log"), now)?;
         let seal_delay = cfg.max_skew.saturating_add(cfg.flush_interval.saturating_mul(2));
-        let seg = SegStore::open(&dir.join("seg"), cfg.seg_specs(), seal_delay, now)?;
+        let (specs, policies, by_class) = cfg.layout();
+        let seg = SegStore::open(&dir.join("seg"), specs, seal_delay, now)?;
         let events = EventLog::open(&dir.join("events"))?;
         Ok(Store {
             cfg,
@@ -701,7 +827,15 @@ impl Store {
             stats: Stats::default(),
             last_gc: 0,
             opened: now,
+            policies,
+            by_class,
+            kept: HashSet::new(),
         })
+    }
+
+    /// 这个键的对象用哪个策略。
+    fn policy_of(&self, key: &str) -> usize {
+        self.by_class.get(class_of(key)).copied().unwrap_or(0)
     }
 
     pub fn cfg(&self) -> &StoreCfg {
@@ -913,11 +1047,18 @@ impl Store {
         let meta = self.reg.get(id).ok_or(StoreError::NotFound)?;
         let nf = meta.schema.fields.len();
         let interval = meta.interval;
-        let tiers = self.cfg.tiers_for(interval);
-        let steps: Vec<u32> = tiers.iter().map(|i| self.cfg.tiers[*i].step).collect();
+        let pol = &self.policies[self.policy_of(&meta.key)];
+        let aggs = pol.aggs_for(interval);
+        let tiers: Vec<usize> = aggs.iter().map(|a| a.0).collect();
+        let steps: Vec<u32> = aggs.iter().map(|a| a.1).collect();
         let mut o = LiveObj {
             burst_path,
             interval,
+            raw_tier: pol.raw_seg,
+            raw_span: pol.raw_span,
+            burst_file_max: pol.burst_file_max,
+            burst_keep: pol.burst_keep,
+            burst_check: 1 << 20,
             accs: tiers.iter().map(|_| Acc::empty(0, nf)).collect(),
             tiers,
             steps,
@@ -997,7 +1138,7 @@ impl Store {
             if ts <= o.last_ts {
                 return Err(PushError::Duplicate);
             }
-            if ts > now.saturating_add(cfg.max_skew) || ts64 + cfg.raw_span as u64 <= now as u64 {
+            if ts > now.saturating_add(cfg.max_skew) || ts64 + o.raw_span as u64 <= now as u64 {
                 return Err(PushError::OutOfRange);
             }
 
@@ -1119,7 +1260,7 @@ impl Store {
             o.pending.push((ts, row));
             o.last_ts = ts;
             // 落盘一直失败时不让待写队列无限长：只留原始层保留期内的量。
-            let cap = (cfg.raw_span / step.max(1)).max(16) as usize;
+            let cap = (o.raw_span / step.max(1)).max(16) as usize;
             if o.pending.len() > cap {
                 let cut = o.pending.len() - cap;
                 o.pending.drain(..cut);
@@ -1174,7 +1315,7 @@ impl Store {
                 None => return Ok(()),
             };
             flush_obj(&mut self.seg, id, o, FlushMode::Normal, now)?;
-            let rows = read_raw(&self.seg, id, o.kinds.len(), b.t_start, t_end)?;
+            let rows = read_raw(&self.seg, o.raw_tier, id, o.kinds.len(), b.t_start, t_end)?;
             let seg = Segment {
                 t_start: rows.first().map(|r| r.0).unwrap_or(b.t_start),
                 t_end,
@@ -1189,14 +1330,15 @@ impl Store {
                 fs::create_dir_all(parent)?;
             }
             burst::append(&o.burst_path, &seg)?;
-            if fs::metadata(&o.burst_path)?.len() > self.cfg.burst_file_max {
-                burst::compact(
-                    &o.burst_path,
-                    self.cfg.burst_file_max,
-                    self.cfg.burst_keep,
-                    self.cfg.burst_half_life,
-                    now,
-                )?;
+            // 设了上限：超了就重写。没设上限但有保留期：长到一定大小清一次过期的。两样都没设：永不重写。
+            let size = fs::metadata(&o.burst_path)?.len();
+            let due = if o.burst_file_max > 0 { size > o.burst_file_max } else { o.burst_keep > 0 && size > o.burst_check };
+            if due {
+                burst::compact(&o.burst_path, o.burst_file_max, o.burst_keep, self.cfg.burst_half_life, now)?;
+                if o.burst_file_max == 0 {
+                    let left = fs::metadata(&o.burst_path).map(|m| m.len()).unwrap_or(0);
+                    o.burst_check = left.saturating_mul(2).max(1 << 20);
+                }
             }
             let fields: Vec<String> = (0..o.names.len())
                 .filter(|i| b.mask & (1u64 << *i) != 0)
@@ -1289,8 +1431,11 @@ impl Store {
                     }
                 }
                 ObjState::Retired => {
-                    if self.cfg.purge_after > 0 && now.saturating_sub(m.state_since) > self.cfg.purge_after {
-                        purge.push(m.id);
+                    if self.cfg.purge_after > 0
+                        && now.saturating_sub(m.state_since) > self.cfg.purge_after
+                        && !self.kept.contains(&m.id)
+                    {
+                        purge.push((m.id, self.policies[self.policy_of(&m.key)].burst_keep == 0));
                     }
                 }
             }
@@ -1307,9 +1452,15 @@ impl Store {
                 self.stats.io_errors += 1;
             }
         }
-        for id in purge {
+        for (id, forever) in purge {
             // 时序数据在共享的段文件里，随窗口过期；这里只有片段文件要删。
-            let _ = fs::remove_file(self.obj_path(id, "burst"));
+            let path = self.obj_path(id, "burst");
+            if forever && fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+                // 片段永久保留：对象留在注册表里（退役状态），片段才查得到。
+                self.kept.insert(id);
+                continue;
+            }
+            let _ = fs::remove_file(path);
             if self.reg.remove(id).is_err() {
                 self.stats.io_errors += 1;
             }
@@ -1433,10 +1584,13 @@ impl Store {
             .collect();
 
         // 这个对象的各层：原始层 + 步长大于间隔的聚合层。
-        let obj_tiers = self.cfg.tiers_for(interval);
-        let mut tier_list: Vec<(u32, u64)> = vec![(interval, self.cfg.raw_span as u64)];
-        for ci in &obj_tiers {
-            tier_list.push((self.cfg.tiers[*ci].step, self.cfg.tiers[*ci].span()));
+        let pol = &self.policies[self.policy_of(&meta.key)];
+        let raw_seg = pol.raw_seg;
+        let aggs = pol.aggs_for(interval);
+        let obj_tiers: Vec<usize> = aggs.iter().map(|a| a.0).collect();
+        let mut tier_list: Vec<(u32, u64)> = vec![(interval, pol.raw_span as u64)];
+        for a in &aggs {
+            tier_list.push((a.1, a.2));
         }
         let tier = match tier {
             Some(t) if t < tier_list.len() => t,
@@ -1451,11 +1605,11 @@ impl Store {
             flush_obj(&mut self.seg, id, o, FlushMode::Normal, now)?;
         }
         let (plan, open) = if tier == 0 {
-            (self.seg.plan_read(0, id, Some(rows::raw_size(nf)), from, to)?, None)
+            (self.seg.plan_read(raw_seg, id, Some(rows::raw_size(nf)), from, to)?, None)
         } else {
             let k = tier - 1;
             let lo = from - from % step;
-            let plan = self.seg.plan_read(1 + obj_tiers[k], id, Some(rows::agg_size(nf)), lo, to)?;
+            let plan = self.seg.plan_read(obj_tiers[k], id, Some(rows::agg_size(nf)), lo, to)?;
             let open = self
                 .live
                 .get(&id)

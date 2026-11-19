@@ -34,7 +34,8 @@ sys.exit(0 if r else 1)" 2>&1)
 
 start_server() {
     $BIN/kestreld --data "$DATA" --listen 127.0.0.1:$PORT --http 127.0.0.1:$HTTP \
-        flush_interval=5 startup_grace=20 >>"$DATA/kestreld.log" 2>&1 &
+        flush_interval=5 startup_grace=20 \
+        class.sim.raw_span=3600 class.sim.tiers=60:120,300:288 class.sim.burst_keep_days=0 class.sim.burst_file_max=0 >>"$DATA/kestreld.log" 2>&1 &
     SRV=$!
     sleep 1
 }
@@ -98,6 +99,15 @@ check "重启后：累计量只在重启处缺一个点" "$API/series?key=sim/7&
     "sum(1 for v in j['fields'][0]['v'] if v is None) <= 1 and all(v == 100 for v in j['fields'][0]['v'] if v is not None)"
 
 check "读文件的查询走了查询线程，且都答完了" "$API/stats" "j['queries_async'] >= 5 and j['queries_pending'] == 0"
+
+# sim 类有自己的保留设置（见 start_server），数据应在它自己的目录里；host 类用全局的。
+if ls "$DATA"/seg/class/sim/raw/*.log >/dev/null 2>&1 && ls "$DATA"/seg/raw/*.log >/dev/null 2>&1 && [ ! -d "$DATA/seg/class/sim/a3600" ]; then
+    ok "按类别的保留设置：sim 类的数据在 seg/class/sim 下，只有配置的两层聚合"
+else
+    bad "按类别的保留设置：目录不对：$(ls "$DATA/seg" "$DATA/seg/class/sim" 2>&1 | tr '\n' ' ')"
+fi
+check "sim 类没有 1 小时层（tier=3 报错），host 类有" "$API/series?key=sim/7&tier=3" "'error' in j"
+check "host 类的 1 小时层查得到" "$API/series?key=host/$HOST&tier=3&from=-3600" "j['step'] == 3600"
 
 echo "== 停掉 hostpush，对象应在失联时限（30 秒）后判失联"
 kill $PUSH; wait $PUSH 2>/dev/null

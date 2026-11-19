@@ -17,6 +17,11 @@ pub struct ServerInfo {
     pub acks: u64,
     pub sync_errors: u64,
     pub sessions: usize,
+    /// 最近一次、最慢一次落盘（写文件，不含 syncfs）与 syncfs 各花了多少毫秒。
+    pub flush_ms_last: u64,
+    pub flush_ms_max: u64,
+    pub sync_ms_last: u64,
+    pub sync_ms_max: u64,
 }
 
 pub struct Request {
@@ -473,6 +478,10 @@ fn stats(store: &Store, info: &ServerInfo, now: u32) -> Vec<u8> {
             ("frames", json::int(info.frames)),
             ("acks", json::int(info.acks)),
             ("sync_errors", json::int(info.sync_errors)),
+            ("flush_ms_last", json::int(info.flush_ms_last)),
+            ("flush_ms_max", json::int(info.flush_ms_max)),
+            ("sync_ms_last", json::int(info.sync_ms_last)),
+            ("sync_ms_max", json::int(info.sync_ms_max)),
             ("rows_ok", json::int(st.rows_ok)),
             ("rows_dup", json::int(st.rows_dup)),
             ("rows_rejected", json::int(st.rows_rejected)),

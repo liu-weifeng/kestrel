@@ -12,7 +12,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kestrel_proto::{split_frame, Frame, MAX_FRAME};
 use kestrel_store::Store;
@@ -152,6 +152,11 @@ pub struct Server {
     sync_errors: u64,
     n_ingest: usize,
     n_http: usize,
+    flush_ms_last: u64,
+    flush_ms_max: u64,
+    sync_started: Option<Instant>,
+    sync_ms_last: u64,
+    sync_ms_max: u64,
 }
 
 fn spawn_syncer(dir: File, efd: RawFd) -> io::Result<Sender<()>> {
@@ -207,6 +212,11 @@ impl Server {
             sync_errors: 0,
             n_ingest: 0,
             n_http: 0,
+            flush_ms_last: 0,
+            flush_ms_max: 0,
+            sync_started: None,
+            sync_ms_last: 0,
+            sync_ms_max: 0,
         })
     }
 
@@ -343,6 +353,10 @@ impl Server {
             acks: self.acks,
             sync_errors: self.sync_errors,
             sessions: self.sessions.len(),
+            flush_ms_last: self.flush_ms_last,
+            flush_ms_max: self.flush_ms_max,
+            sync_ms_last: self.sync_ms_last,
+            sync_ms_max: self.sync_ms_max,
         };
         let conn = match self.conns[idx].as_mut() {
             Some(c) => c,
@@ -495,6 +509,10 @@ impl Server {
         unsafe {
             libc::read(self.sync_efd, &mut v as *mut u64 as *mut libc::c_void, 8);
         }
+        if let Some(t) = self.sync_started.take() {
+            self.sync_ms_last = t.elapsed().as_millis() as u64;
+            self.sync_ms_max = self.sync_ms_max.max(self.sync_ms_last);
+        }
         let marks = match self.in_sync.take() {
             Some(m) => m,
             None => return,
@@ -539,7 +557,11 @@ impl Server {
 
     /// 落盘（§3.4 第 2 步）：写文件，记下各连接的序号，请同步线程做 `syncfs`。
     fn flush(&mut self) {
-        if let Err(e) = self.store.flush_all(false) {
+        let began = Instant::now();
+        let res = self.store.flush_all(false);
+        self.flush_ms_last = began.elapsed().as_millis() as u64;
+        self.flush_ms_max = self.flush_ms_max.max(self.flush_ms_last);
+        if let Err(e) = res {
             // 没写完整就不确认；数据还在内存里，下一轮再写。
             log!("flush failed: {}", e);
             return;
@@ -561,6 +583,7 @@ impl Server {
             }
         }
         if self.sync_tx.send(()).is_ok() {
+            self.sync_started = Some(Instant::now());
             self.in_sync = Some(marks);
         }
     }

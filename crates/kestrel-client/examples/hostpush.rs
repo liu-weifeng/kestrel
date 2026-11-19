@@ -1,10 +1,11 @@
 //! 演示「服务自己取数、自己推」：把本机的 CPU、内存、负载推给 kestreld。
 //!
 //! ```text
-//! cargo run --example hostpush -- 127.0.0.1:7410 [--interval 秒] [--objects N]
+//! cargo run --example hostpush -- 127.0.0.1:7410 [--interval 秒] [--objects N] [--fields F]
 //! ```
 //!
-//! `--objects N` 另外注册 N 个模拟对象（`sim/0` … `sim/N-1`），每拍各推一行，用来压规模。
+//! `--objects N` 另外注册 N 个模拟对象（`sim/0` … `sim/N-1`），每拍各推一行，用来压规模；
+//! `--fields F` 是每个模拟对象的字段数（3..=64，默认 3）。
 
 use std::fs;
 use std::thread;
@@ -60,19 +61,24 @@ fn main() {
     let mut addr = "127.0.0.1:7410".to_string();
     let mut interval: u32 = 10;
     let mut nsim: u64 = 0;
+    let mut nfields: usize = 3;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--interval" => {
                 i += 1;
-                interval = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(10).max(1);
+                interval = args.get(i).and_then(|v| v.parse::<u32>().ok()).unwrap_or(10).max(1);
             }
             "--objects" => {
                 i += 1;
-                nsim = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+                nsim = args.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            }
+            "--fields" => {
+                i += 1;
+                nfields = args.get(i).and_then(|v| v.parse::<usize>().ok()).unwrap_or(3).clamp(3, 64);
             }
             "-h" | "--help" => {
-                println!("用法：hostpush [地址:端口] [--interval 秒] [--objects N]");
+                println!("用法：hostpush [地址:端口] [--interval 秒] [--objects N] [--fields F]");
                 return;
             }
             other => addr = other.to_string(),
@@ -80,7 +86,11 @@ fn main() {
         i += 1;
     }
 
-    let client = Client::start(Options::new(&addr, "hostpush"));
+    let mut opts = Options::new(&addr, "hostpush");
+    // 未确认缓冲要装得下几个落盘周期的数据：每行约 20 + 8 × 字段数 字节。
+    let per_tick = (nsim as usize + 1) * (20 + 8 * nfields);
+    opts.max_buffer = (per_tick * (600 / interval.max(1) as usize).max(30)).max(4 << 20);
+    let client = Client::start(opts);
     let host = fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "unknown".into());
 
     let host_schema = client.schema(Schema::new(
@@ -97,10 +107,12 @@ fn main() {
     let host_obj = client.object(&format!("host/{}", host), host_schema, interval, &[("host", host.as_str())]);
     host_obj.event(severity::INFO, "hostpush.start", &format!("interval={}s sim_objects={}", interval, nsim));
 
-    let sim_schema = client.schema(Schema::new(
-        "sim.basic",
-        vec![FieldDef::gauge("value", "").floor(50.0), FieldDef::counter("ticks", ""), FieldDef::state("phase")],
-    ));
+    let mut sim_fields =
+        vec![FieldDef::gauge("value", "").floor(50.0), FieldDef::counter("ticks", ""), FieldDef::state("phase")];
+    for k in 3..nfields {
+        sim_fields.push(FieldDef::gauge(&format!("g{}", k), "").floor(50.0));
+    }
+    let sim_schema = client.schema(Schema::new("sim.basic", sim_fields));
     let sims: Vec<_> = (0..nsim)
         .map(|n| client.object(&format!("sim/{}", n), sim_schema, interval, &[("host", host.as_str()), ("group", "sim")]))
         .collect();
@@ -136,12 +148,17 @@ fn main() {
             Value::State(1),
         ]);
 
+        let mut row: Vec<Value> = Vec::with_capacity(nfields);
         for (n, obj) in sims.iter().enumerate() {
-            obj.push(&[
-                Value::Gauge(sim_value(n as u64, tick)),
-                Value::Counter(tick * 100),
-                Value::State(((tick / 30) % 3) as u32),
-            ]);
+            row.clear();
+            row.push(Value::Gauge(sim_value(n as u64, tick)));
+            row.push(Value::Counter(tick * 100));
+            row.push(Value::State(((tick / 30) % 3) as u32));
+            for k in 3..nfields {
+                // 各字段相位不同的慢变化，不带尖峰。
+                row.push(Value::Gauge(50.0 + 20.0 * ((tick as f64 + (n * 7 + k * 11) as f64) / 60.0).sin()));
+            }
+            obj.push(&row);
         }
 
         if tick % 6 == 0 {

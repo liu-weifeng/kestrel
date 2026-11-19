@@ -1,6 +1,8 @@
 //! Store：把注册表、段存储、聚合、突发检测、事件日志串起来（设计 §2、§5、§6）。
 //!
 //! 不开线程、不取系统时间：当前时间由调用方传入，所有操作同步完成。
+//! 查询各有两步的形式（`plan_*` → `run`）：第一步在持有 Store 的线程里做，只动内存；
+//! 第二步读文件，不碰 Store，调用方可以放到别的线程（§5.4、§8）。
 //! `flush_all` 只写文件，不做 `syncfs`，同步与确认由服务端安排（§3.4）。
 
 use std::collections::HashMap;
@@ -13,10 +15,10 @@ use kestrel_proto::{Kind, Schema, FLAG_NO_BURST};
 use crate::burst::{self, Segment};
 use crate::cell::Cell;
 use crate::detect::{DetectCfg, Detector};
-use crate::events::{Event, EventLog};
+use crate::events::{Event, EventLog, EventQuery};
 use crate::registry::{ObjMeta, ObjState, Registry};
 use crate::rows::{self, AggRow, TierCfg};
-use crate::seg::{SealDone, SealJob, SegStats, SegStore, TierSpec};
+use crate::seg::{ReadPlan, SealDone, SealJob, SegStats, SegStore, TierSpec};
 
 /// 服务端自己产生的事件的来源名。
 pub const SELF_SOURCE: &str = "kestreld";
@@ -234,6 +236,100 @@ pub struct Series {
     pub raw: bool,
     pub t: Vec<u32>,
     pub cols: Vec<Col>,
+}
+
+/// 一次序列查询里读文件的那一半：[`Store::plan_series`] 生成，[`SeriesQuery::run`] 可以在任何线程执行。
+pub struct SeriesQuery {
+    tier: usize,
+    step: u32,
+    nf: usize,
+    /// 要的字段在指标集里的下标，与 `cols` 一一对应。
+    idx: Vec<usize>,
+    cols: Vec<Col>,
+    plan: ReadPlan,
+    /// 聚合层正在累积的那个桶（定计划时从内存里取的），盖在读到的行上。
+    open: Option<AggRow>,
+}
+
+impl SeriesQuery {
+    pub fn run(self) -> Result<Series, StoreError> {
+        let SeriesQuery { tier, step, nf, idx, mut cols, plan, open } = self;
+        let (_, bytes) = plan.run()?;
+        let mut t = Vec::new();
+        if tier == 0 {
+            for r in bytes.chunks_exact(rows::raw_size(nf)) {
+                let (ts, vals) = rows::decode_raw(r, nf);
+                t.push(ts);
+                for (c, i) in cols.iter_mut().zip(idx.iter()) {
+                    c.v.push(vals[*i]);
+                }
+            }
+        } else {
+            let mut rows_out: Vec<AggRow> =
+                bytes.chunks_exact(rows::agg_size(nf)).map(|r| rows::decode_agg(r, nf)).collect();
+            if let Some(row) = open {
+                match rows_out.binary_search_by_key(&row.t, |r| r.t) {
+                    Ok(p) => rows_out[p] = row,
+                    Err(p) => rows_out.insert(p, row),
+                }
+            }
+            for row in rows_out {
+                t.push(row.t);
+                for (c, i) in cols.iter_mut().zip(idx.iter()) {
+                    let cell = &row.cells[*i];
+                    if c.kind == Kind::State {
+                        c.v.push(if cell.is_empty() { f64::NAN } else { cell.last_state() as f64 });
+                        c.min.push(f64::NAN);
+                        c.max.push(f64::NAN);
+                        c.count.push(cell.changes());
+                        c.tmax.push(0);
+                        c.mask.push(cell.mask());
+                    } else if cell.is_empty() {
+                        c.v.push(f64::NAN);
+                        c.min.push(f64::NAN);
+                        c.max.push(f64::NAN);
+                        c.count.push(0);
+                        c.tmax.push(0);
+                        c.mask.push(0);
+                    } else {
+                        c.v.push(cell.avg());
+                        c.min.push(cell.min());
+                        c.max.push(cell.max());
+                        c.count.push(cell.count);
+                        c.tmax.push(row.t.saturating_add(cell.tmax()));
+                        c.mask.push(0);
+                    }
+                }
+            }
+        }
+        Ok(Series { tier, step, raw: tier == 0, t, cols })
+    }
+}
+
+/// 一次突发片段查询里读文件的那一半。片段文件的重写是「写临时文件再改名」，追加是一次写，
+/// 所以和主线程并发时读到的要么是完整的旧文件，要么尾巴上少一个还没写完的片段。
+pub struct BurstQuery {
+    path: PathBuf,
+    from: u32,
+    to: u32,
+}
+
+impl BurstQuery {
+    pub fn run(self) -> Result<Vec<Segment>, StoreError> {
+        let mut segs = burst::read_all(&self.path)?;
+        segs.retain(|s| s.t_end >= self.from && s.t_start <= self.to);
+        segs.sort_by_key(|s| s.t_start);
+        Ok(segs)
+    }
+}
+
+/// 一次事件查询里读文件的那一半。
+pub struct EventsQuery(EventQuery);
+
+impl EventsQuery {
+    pub fn run(self) -> Result<Vec<Event>, StoreError> {
+        Ok(self.0.run()?)
+    }
 }
 
 /// 聚合层里正在累积的桶。
@@ -1288,6 +1384,22 @@ impl Store {
         tier: Option<usize>,
         now: u32,
     ) -> Result<Series, StoreError> {
+        self.plan_series(id, fields, from, to, points, tier, now)?.run()
+    }
+
+    /// [`Store::query_series`] 的前一半：校验参数、选层、把这个对象待写的行放进写缓冲、
+    /// 取出内存里正在累积的桶、记下要读哪些文件。不读文件。
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_series(
+        &mut self,
+        id: u64,
+        fields: &[String],
+        from: u32,
+        to: u32,
+        points: u32,
+        tier: Option<usize>,
+        now: u32,
+    ) -> Result<SeriesQuery, StoreError> {
         let meta = self.reg.get(id).ok_or(StoreError::NotFound)?;
         let nf = meta.schema.fields.len();
         let interval = meta.interval;
@@ -1338,72 +1450,41 @@ impl Store {
         if let Some(o) = self.live.get_mut(&id) {
             flush_obj(&mut self.seg, id, o, FlushMode::Normal, now)?;
         }
-        let mut t = Vec::new();
-        if tier == 0 {
-            for (ts, vals) in read_raw(&self.seg, id, nf, from, to)? {
-                t.push(ts);
-                for (c, i) in cols.iter_mut().zip(idx.iter()) {
-                    c.v.push(vals[*i]);
-                }
-            }
+        let (plan, open) = if tier == 0 {
+            (self.seg.plan_read(0, id, Some(rows::raw_size(nf)), from, to)?, None)
         } else {
             let k = tier - 1;
-            let mut rows_out = read_agg(&self.seg, id, nf, obj_tiers[k], step, from, to)?;
-            if let Some(o) = self.live.get(&id) {
-                if let Some(acc) = o.accs.get(k) {
-                    if acc.has_data() && acc.t >= from - from % step && acc.t <= to {
-                        let row = acc.to_row();
-                        match rows_out.binary_search_by_key(&row.t, |r| r.t) {
-                            Ok(p) => rows_out[p] = row,
-                            Err(p) => rows_out.insert(p, row),
-                        }
-                    }
-                }
-            }
-            for row in rows_out {
-                t.push(row.t);
-                for (c, i) in cols.iter_mut().zip(idx.iter()) {
-                    let cell = &row.cells[*i];
-                    if c.kind == Kind::State {
-                        c.v.push(if cell.is_empty() { f64::NAN } else { cell.last_state() as f64 });
-                        c.min.push(f64::NAN);
-                        c.max.push(f64::NAN);
-                        c.count.push(cell.changes());
-                        c.tmax.push(0);
-                        c.mask.push(cell.mask());
-                    } else if cell.is_empty() {
-                        c.v.push(f64::NAN);
-                        c.min.push(f64::NAN);
-                        c.max.push(f64::NAN);
-                        c.count.push(0);
-                        c.tmax.push(0);
-                        c.mask.push(0);
-                    } else {
-                        c.v.push(cell.avg());
-                        c.min.push(cell.min());
-                        c.max.push(cell.max());
-                        c.count.push(cell.count);
-                        c.tmax.push(row.t.saturating_add(cell.tmax()));
-                        c.mask.push(0);
-                    }
-                }
-            }
-        }
-        Ok(Series { tier, step, raw: tier == 0, t, cols })
+            let lo = from - from % step;
+            let plan = self.seg.plan_read(1 + obj_tiers[k], id, Some(rows::agg_size(nf)), lo, to)?;
+            let open = self
+                .live
+                .get(&id)
+                .and_then(|o| o.accs.get(k))
+                .filter(|acc| acc.has_data() && acc.t >= lo && acc.t <= to)
+                .map(|acc| acc.to_row());
+            (plan, open)
+        };
+        Ok(SeriesQuery { tier, step, nf, idx, cols, plan, open })
     }
 
     /// 与 `[from, to]` 有交叠的突发片段，按开始时间升序。还没结束的突发不在其中。
     pub fn query_bursts(&self, id: u64, from: u32, to: u32) -> Result<Vec<Segment>, StoreError> {
+        self.plan_bursts(id, from, to)?.run()
+    }
+
+    pub fn plan_bursts(&self, id: u64, from: u32, to: u32) -> Result<BurstQuery, StoreError> {
         if self.reg.get(id).is_none() {
             return Err(StoreError::NotFound);
         }
-        let mut segs = burst::read_all(&self.obj_path(id, "burst"))?;
-        segs.retain(|s| s.t_end >= from && s.t_start <= to);
-        segs.sort_by_key(|s| s.t_start);
-        Ok(segs)
+        Ok(BurstQuery { path: self.obj_path(id, "burst"), from, to })
     }
 
     pub fn query_events(&mut self, from_ms: i64, to_ms: i64, obj: Option<u64>, limit: usize) -> Result<Vec<Event>, StoreError> {
-        Ok(self.events.query(from_ms, to_ms, obj, limit)?)
+        self.plan_events(from_ms, to_ms, obj, limit)?.run()
+    }
+
+    /// 把事件日志的写缓冲写进文件，记下要查什么。
+    pub fn plan_events(&mut self, from_ms: i64, to_ms: i64, obj: Option<u64>, limit: usize) -> Result<EventsQuery, StoreError> {
+        Ok(EventsQuery(self.events.plan_query(from_ms, to_ms, obj, limit)?))
     }
 }

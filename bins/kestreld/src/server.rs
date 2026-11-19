@@ -5,6 +5,9 @@
 //! 记下的序号回 ACK。`syncfs` 期间主循环照常收数。
 //!
 //! 封存（§5.1）：主循环只负责取任务和登记结果，读写文件在封存线程里做，同一时间只有一个任务。
+//!
+//! 查询（§8、§9）：要读文件的查询由主循环向 Store 取一个计划，交给查询线程读文件、拼结果；
+//! 这条连接在此期间挂起（不再登记可读事件），结果回来后由主循环发出去。主循环自己不为查询读盘。
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -13,6 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +24,7 @@ use kestrel_proto::{split_frame, Frame, MAX_FRAME};
 use kestrel_store::{SealDone, SealJob, Store};
 
 use crate::config::Config;
-use crate::http::{self, ServerInfo};
+use crate::http::{self, Reply, ServerInfo};
 use crate::ingest::{self, IngestState, Session};
 
 /// 收到 SIGTERM / SIGINT 后置位，主循环看到就收尾退出。
@@ -32,6 +36,7 @@ const TOKEN_INGEST: u64 = 0;
 const TOKEN_HTTP: u64 = 1;
 const TOKEN_SYNC: u64 = 2;
 const TOKEN_SEAL: u64 = 3;
+const TOKEN_QUERY: u64 = 4;
 /// 连接的 token = (代号 << 32) | (槽位 + TOKEN_BASE)。
 const TOKEN_BASE: u64 = 16;
 
@@ -43,6 +48,8 @@ const EV_ERR: u32 = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
 const HTTP_IDLE: u32 = 30;
 /// 会话记忆保留多久（秒）。
 const SESSION_KEEP: u32 = 3600;
+/// 交给查询线程、还没答完的请求最多这么多，再来的直接回 503。
+const MAX_QUERY_QUEUE: usize = 256;
 /// 发不出去的输出积到这么多就断开这条连接。
 const MAX_WBUF: usize = 64 << 20;
 
@@ -105,6 +112,10 @@ impl Epoll {
     }
 }
 
+fn token_of(gen: u32, idx: usize) -> u64 {
+    ((gen as u64) << 32) | (idx as u64 + TOKEN_BASE)
+}
+
 enum ConnKind {
     Ingest(IngestState),
     Http,
@@ -122,6 +133,8 @@ struct Conn {
     /// 输出发完后断开。
     close_after_write: bool,
     last_io: u32,
+    /// 查询连接：请求已经交给查询线程、还在等结果（记的是收到请求的时刻）。
+    pending: Option<Instant>,
     kind: ConnKind,
 }
 
@@ -169,6 +182,14 @@ pub struct Server {
     seal_busy: bool,
     seal_ms_last: u64,
     seal_ms_max: u64,
+    query_tx: Sender<(u64, http::Job)>,
+    query_rx: Receiver<(u64, http::Finish)>,
+    query_efd: RawFd,
+    queries_async: u64,
+    queries_pending: usize,
+    query_ms_last: u64,
+    query_ms_max: u64,
+    http_main_ms_max: u64,
 }
 
 fn spawn_syncer(dir: File, efd: RawFd) -> io::Result<Sender<()>> {
@@ -204,6 +225,44 @@ fn spawn_sealer(efd: RawFd) -> io::Result<(Sender<SealJob>, Receiver<SealDone>)>
     Ok((job_tx, done_rx))
 }
 
+/// 查询线程：`n` 个线程从同一个队列取任务，结果连同连接的 token 送回并用 eventfd 叫醒主循环。
+fn spawn_queriers(n: usize, efd: RawFd) -> io::Result<(Sender<(u64, http::Job)>, Receiver<(u64, http::Finish)>)> {
+    let (job_tx, job_rx) = mpsc::channel::<(u64, http::Job)>();
+    let job_rx = Arc::new(Mutex::new(job_rx));
+    let (done_tx, done_rx) = mpsc::channel::<(u64, http::Finish)>();
+    for i in 0..n.max(1) {
+        let job_rx = job_rx.clone();
+        let done_tx = done_tx.clone();
+        thread::Builder::new().name(format!("kestrel-query-{}", i)).spawn(move || loop {
+            // 锁只在等任务时拿着，执行任务时已经放开。
+            let next = match job_rx.lock() {
+                Ok(rx) => rx.recv(),
+                Err(_) => break,
+            };
+            let (token, job) = match next {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            // 任务里出了意外也要给这条连接一个答复，线程不能少。
+            let fin = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                Ok(f) => f,
+                Err(_) => {
+                    let f: http::Finish = Box::new(|_: &Store| http::fail(500, "query failed"));
+                    f
+                }
+            };
+            if done_tx.send((token, fin)).is_err() {
+                break;
+            }
+            let one: u64 = 1;
+            unsafe {
+                libc::write(efd, &one as *const u64 as *const libc::c_void, 8);
+            }
+        })?;
+    }
+    Ok((job_tx, done_rx))
+}
+
 impl Server {
     pub fn new(cfg: Config) -> Result<Server, String> {
         let now = (now_ms() / 1000) as u32;
@@ -224,6 +283,9 @@ impl Server {
         let seal_efd = cvt(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) }).map_err(io_err)?;
         ep.add(seal_efd, libc::EPOLLIN as u32, TOKEN_SEAL).map_err(io_err)?;
         let (seal_tx, seal_rx) = spawn_sealer(seal_efd).map_err(io_err)?;
+        let query_efd = cvt(unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) }).map_err(io_err)?;
+        ep.add(query_efd, libc::EPOLLIN as u32, TOKEN_QUERY).map_err(io_err)?;
+        let (query_tx, query_rx) = spawn_queriers(cfg.query_threads, query_efd).map_err(io_err)?;
         Ok(Server {
             cfg,
             store,
@@ -258,6 +320,14 @@ impl Server {
             seal_busy: false,
             seal_ms_last: 0,
             seal_ms_max: 0,
+            query_tx,
+            query_rx,
+            query_efd,
+            queries_async: 0,
+            queries_pending: 0,
+            query_ms_last: 0,
+            query_ms_max: 0,
+            http_main_ms_max: 0,
         })
     }
 
@@ -282,6 +352,7 @@ impl Server {
                     TOKEN_HTTP => self.accept(true, now),
                     TOKEN_SYNC => self.sync_done(),
                     TOKEN_SEAL => self.seal_done(),
+                    TOKEN_QUERY => self.query_done(now),
                     t => self.conn_event(t, flags, now),
                 }
             }
@@ -357,6 +428,7 @@ impl Server {
                 want_out: false,
                 close_after_write: false,
                 last_io: now,
+                pending: None,
                 kind: if is_http { ConnKind::Http } else { ConnKind::Ingest(IngestState::default()) },
             });
         }
@@ -403,6 +475,11 @@ impl Server {
             tick_ms_max: self.tick_ms_max,
             seal_ms_last: self.seal_ms_last,
             seal_ms_max: self.seal_ms_max,
+            queries_async: self.queries_async,
+            queries_pending: self.queries_pending,
+            query_ms_last: self.query_ms_last,
+            query_ms_max: self.query_ms_max,
+            http_main_ms_max: self.http_main_ms_max,
         };
         let conn = match self.conns[idx].as_mut() {
             Some(c) => c,
@@ -429,7 +506,11 @@ impl Server {
             }
         }
 
-        let Conn { rbuf, wbuf, kind, close_after_write, peer, .. } = conn;
+        let Conn { rbuf, wbuf, kind, close_after_write, peer, pending, gen, stream, .. } = conn;
+        if pending.is_some() {
+            // 挂起期间没有登记可读事件，能到这里只可能是连接出错或被对端重置。
+            return true;
+        }
         if *close_after_write {
             // 已经决定断开，剩下的输入不再处理。
             rbuf.clear();
@@ -475,9 +556,34 @@ impl Server {
             }
             ConnKind::Http => match http::parse_request(rbuf) {
                 Ok(Some(req)) => {
-                    let resp = http::handle(&mut self.store, &info, &req, now);
-                    wbuf.extend_from_slice(&resp);
                     rbuf.clear();
+                    let began = Instant::now();
+                    let mut parked = false;
+                    match http::handle(&mut self.store, &info, &req, now) {
+                        Reply::Now(resp) => wbuf.extend_from_slice(&resp),
+                        Reply::Later(job) => {
+                            let token = token_of(*gen, idx);
+                            if self.queries_pending >= MAX_QUERY_QUEUE {
+                                wbuf.extend_from_slice(&http::fail(503, "too many queries in flight"));
+                            } else if self.query_tx.send((token, job)).is_ok() {
+                                self.queries_async += 1;
+                                self.queries_pending += 1;
+                                parked = true;
+                            } else {
+                                wbuf.extend_from_slice(&http::fail(500, "query threads are gone"));
+                            }
+                        }
+                    }
+                    let ms = began.elapsed().as_millis() as u64;
+                    self.http_main_ms_max = self.http_main_ms_max.max(ms);
+                    if parked {
+                        // 等结果期间不看这条连接的输入（对端半关也不理），只留出错 / 挂断的通知。
+                        *pending = Some(began);
+                        if self.ep.modify(stream.as_raw_fd(), 0, token_of(*gen, idx)).is_err() {
+                            return true;
+                        }
+                        return false;
+                    }
                     *close_after_write = true;
                 }
                 Ok(None) => {}
@@ -605,6 +711,43 @@ impl Server {
                 log!("seal failed: {}", e);
             }
             self.seal_busy = false;
+        }
+    }
+
+    /// 查询线程答完了若干请求：做收尾，把响应挂到各自的连接上发出去。
+    fn query_done(&mut self, now: u32) {
+        let mut v: u64 = 0;
+        unsafe {
+            libc::read(self.query_efd, &mut v as *mut u64 as *mut libc::c_void, 8);
+        }
+        while let Ok((token, fin)) = self.query_rx.try_recv() {
+            self.queries_pending = self.queries_pending.saturating_sub(1);
+            let slot = token & 0xffff_ffff;
+            if slot < TOKEN_BASE {
+                continue;
+            }
+            let idx = (slot - TOKEN_BASE) as usize;
+            let gen = (token >> 32) as u32;
+            // 连接可能已经没了（对端断开、等太久被回收），那就不用收尾了。
+            let waiting = matches!(self.conns.get(idx), Some(Some(c)) if c.gen == gen && c.pending.is_some());
+            if !waiting {
+                continue;
+            }
+            let began = Instant::now();
+            let resp = fin(&self.store);
+            self.http_main_ms_max = self.http_main_ms_max.max(began.elapsed().as_millis() as u64);
+            if let Some(Some(conn)) = self.conns.get_mut(idx) {
+                if let Some(t) = conn.pending.take() {
+                    self.query_ms_last = t.elapsed().as_millis() as u64;
+                    self.query_ms_max = self.query_ms_max.max(self.query_ms_last);
+                }
+                conn.wbuf.extend_from_slice(&resp);
+                conn.close_after_write = true;
+                conn.last_io = now;
+            }
+            if self.pump_out(idx) {
+                self.close_conn(idx);
+            }
         }
     }
 

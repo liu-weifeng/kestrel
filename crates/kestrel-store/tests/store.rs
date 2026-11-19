@@ -352,3 +352,42 @@ fn sealing_snapshots_and_restarts_keep_every_tier_consistent() {
         assert_eq!(agg.cols[0].count[i] as usize, n, "桶 {}", b);
     }
 }
+
+#[test]
+fn planned_queries_run_on_another_thread_with_plan_time_data() {
+    let dir = tmpdir("plan");
+    let mut s = Store::open(&dir, StoreCfg::default(), T0).unwrap();
+    let id = reg(&mut s, "vm/a", T0);
+    for i in 0..12u32 {
+        push(&mut s, id, T0 + 10 * i, i as f64, 1000 * i as u64, 1).unwrap();
+    }
+    let now = T0 + 110;
+    // 定计划只动内存；这时数据还一行都没落盘（都在写缓冲和正在累积的桶里）
+    let raw = s.plan_series(id, &[], T0, T0 + 600, 600, Some(0), now).unwrap();
+    let agg = s.plan_series(id, &["cpu".to_string()], T0, T0 + 600, 600, Some(1), now).unwrap();
+    let evq = s.plan_events(0, i64::MAX, None, 100).unwrap();
+    let bq = s.plan_bursts(id, 0, u32::MAX).unwrap();
+    assert!(s.plan_series(id, &["nope".to_string()], T0, T0 + 600, 600, None, now).is_err());
+    assert!(s.plan_bursts(id + 1000, 0, u32::MAX).is_err());
+    // 之后来的数据、之后的落盘都不影响已经定好的计划
+    for i in 12..18u32 {
+        push(&mut s, id, T0 + 10 * i, i as f64, 1000 * i as u64, 1).unwrap();
+    }
+    s.flush_all(false, T0 + 180).unwrap();
+    let (raw, agg, bursts) = std::thread::spawn(move || {
+        let _ = evq.run().unwrap();
+        (raw.run().unwrap(), agg.run().unwrap(), bq.run().unwrap())
+    })
+    .join()
+    .unwrap();
+    assert!(raw.raw);
+    assert_eq!(raw.t.len(), 12);
+    assert_eq!(raw.cols[0].v[11], 11.0);
+    assert_eq!(agg.t, vec![T0, T0 + 60]);
+    assert_eq!(agg.cols.len(), 1);
+    assert_eq!(agg.cols[0].count, vec![6, 6]);
+    assert_eq!(agg.cols[0].max, vec![5.0, 11.0]);
+    assert!(bursts.is_empty());
+    // 现在再查就看得到新数据
+    assert_eq!(s.query_series(id, &[], T0, T0 + 600, 600, Some(0), T0 + 180).unwrap().t.len(), 18);
+}

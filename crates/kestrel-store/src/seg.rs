@@ -14,6 +14,11 @@
 //! 索引副本的任务 → [`SealJob::run`] 读写文件 → [`SegStore::finish_seal`] 登记结果。
 //! 任务进行期间这个窗口照常可读；新来的迟到数据写进另一个日志，不受影响。
 //!
+//! 读也分两步：[`SegStore::plan_read`] 只看内存里的索引，记下要读哪些文件的哪些位置
+//! （还在写缓冲里的块直接拷出来）→ [`ReadPlan::run`] 读文件，可以放到别的线程做。
+//! 计划自带日志的文件句柄，所以执行前窗口被封存、旧日志被删、窗口过期都不要紧：
+//! 读到的至少是定计划那一刻的数据（整个窗口过期被删时少掉的是本来就该过期的那部分）。
+//!
 //! 这里只认「前 4 字节是时间的定长行」，不关心行里是什么。不做 `fsync`：
 //! 由调用方定期对数据目录 `syncfs`，同步成功后才删被新段取代的旧日志
 //! （[`SegStore::take_superseded`] / [`SegStore::remove_superseded`]）。
@@ -118,6 +123,62 @@ pub struct SealDone {
     pub bytes: u64,
     pub elapsed_ms: u64,
     pub result: io::Result<()>,
+}
+
+/// 读计划里的一项。各项按写入先后排，同一时间的行以后面的为准。
+enum ReadPart {
+    /// 段文件：执行时才打开、二分。文件没了（窗口过期）就跳过。
+    Seg(PathBuf),
+    /// 一个日志里已经写进文件的块。
+    Log(File, Vec<BlockRef>),
+    /// 定计划时还在写缓冲里的一个块（整块拷出来的，含块头）。
+    Mem(Vec<u8>),
+}
+
+/// 一次读的计划：[`SegStore::plan_read`] 在持有 `SegStore` 的线程里生成，
+/// [`ReadPlan::run`] 可以在任何线程执行，不碰 `SegStore`。
+pub struct ReadPlan {
+    obj: u64,
+    from: u32,
+    to: u32,
+    want: Option<usize>,
+    parts: Vec<ReadPart>,
+}
+
+impl ReadPlan {
+    /// 读文件。返回值同 [`SegStore::read`]。
+    pub fn run(self) -> io::Result<(usize, Vec<u8>)> {
+        let ReadPlan { obj, from, to, want, parts } = self;
+        let mut rows = Rows::new();
+        for part in parts {
+            match part {
+                ReadPart::Seg(path) => match File::open(&path) {
+                    Ok(f) => {
+                        if let Some(e) = seg_find(&f, obj)? {
+                            if let Some(run) = seg_run(&f, &e)? {
+                                rows.add(&run, e.row_size as usize, from, to);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                },
+                ReadPart::Log(file, refs) => {
+                    for r in refs {
+                        if let Some((rs, b)) = read_block_at(&file, r, obj)? {
+                            rows.add(&b, rs, from, to);
+                        }
+                    }
+                }
+                ReadPart::Mem(buf) => {
+                    if let Some((rs, b)) = parse_block(buf, obj) {
+                        rows.add(&b, rs, from, to);
+                    }
+                }
+            }
+        }
+        Ok(rows.finish(want))
+    }
 }
 
 impl SealJob {
@@ -395,7 +456,7 @@ impl ActiveLog {
     }
 }
 
-/// 从文件里读一个块（封存任务用：它拿到的日志已经全部写进文件）。
+/// 从文件里读一个块（封存任务和读计划用：它们只拿已经写进文件的块）。
 fn read_block_at(file: &File, r: BlockRef, obj: u64) -> io::Result<Option<(usize, Vec<u8>)>> {
     let mut buf = vec![0u8; r.len as usize];
     file.read_exact_at(&mut buf, r.off8 as u64 * 8)?;
@@ -652,17 +713,41 @@ impl SegStore {
     /// 一个对象在 `[from, to]` 的行：返回 `(行长, 按时间升序拼接的行)`，同一时间留后写的。
     /// `row_size` 给了就只要这个长度的行。
     pub fn read(&self, tier: usize, obj: u64, row_size: Option<usize>, from: u32, to: u32) -> io::Result<(usize, Vec<u8>)> {
+        self.plan_read(tier, obj, row_size, from, to)?.run()
+    }
+
+    /// [`SegStore::read`] 的前一半：只看内存索引，不读文件（每个有这个对象数据的日志复制一个句柄）。
+    pub fn plan_read(&self, tier: usize, obj: u64, row_size: Option<usize>, from: u32, to: u32) -> io::Result<ReadPlan> {
         let t = &self.tiers[tier];
-        let mut rows = Rows::new();
+        let mut parts = Vec::new();
         if to >= from {
             for (key, win) in t.wins.range(..=(to, u32::MAX)) {
                 if key.0 as u64 + key.1 as u64 <= from as u64 {
                     continue;
                 }
-                collect_win(&t.dir, *key, win, obj, from, to, &mut rows)?;
+                if win.has_seg {
+                    parts.push(ReadPart::Seg(seg_path(&t.dir, *key)));
+                }
+                for log in &win.logs {
+                    let refs = match log.index.get(&obj) {
+                        Some(r) => r,
+                        None => continue,
+                    };
+                    // 偏移是递增的：前面一截在文件里，后面一截在写缓冲里。
+                    let on_disk = refs.iter().take_while(|r| (r.off8 as u64 * 8) < log.disk_len).count();
+                    if on_disk > 0 {
+                        parts.push(ReadPart::Log(log.file.try_clone()?, refs[..on_disk].to_vec()));
+                    }
+                    for r in &refs[on_disk..] {
+                        let p = (r.off8 as u64 * 8 - log.disk_len) as usize;
+                        if let Some(b) = log.wbuf.get(p..p + r.len as usize) {
+                            parts.push(ReadPart::Mem(b.to_vec()));
+                        }
+                    }
+                }
             }
         }
-        Ok(rows.finish(row_size))
+        Ok(ReadPlan { obj, from, to, want: row_size, parts })
     }
 
     /// 一个对象在这一层里不晚于 `upto` 的最新一行。从最新的窗口往回找。
@@ -1019,6 +1104,47 @@ mod tests {
         assert_eq!(s.maintain(T0 + 200).unwrap(), 1);
         assert_eq!(s.window_counts(), (1, 0));
         assert_eq!(read(&s, 1, 0, u32::MAX), vec![(T0 + 10, 1), (T0 + 20, 22), (T0 + 30, 3)]);
+    }
+
+    #[test]
+    fn a_read_plan_survives_sealing_log_removal_and_expiry() {
+        let dir = tmpdir("seg-plan");
+        let mut s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+        s.append(0, 1, RS, &rows(&[(T0 + 10, 1), (T0 + 20, 2)]), T0).unwrap();
+        s.flush_writes().unwrap();
+        // 一块在文件里，一块还在写缓冲里
+        s.append(0, 1, RS, &rows(&[(T0 + 30, 3)]), T0).unwrap();
+        s.append(0, 2, RS, &rows(&[(T0 + 10, 7)]), T0).unwrap();
+        let want = vec![(T0 + 10, 1), (T0 + 20, 2), (T0 + 30, 3)];
+        let p1 = s.plan_read(0, 1, Some(RS), 0, u32::MAX).unwrap();
+        let p2 = s.plan_read(0, 1, Some(RS), 0, u32::MAX).unwrap();
+        let p3 = s.plan_read(0, 1, Some(RS), T0 + 20, T0 + 30).unwrap();
+        let p4 = s.plan_read(0, 1, Some(RS), 0, u32::MAX).unwrap();
+        // 定完计划之后才写进来的不在计划里
+        s.append(0, 1, RS, &rows(&[(T0 + 40, 4)]), T0).unwrap();
+        assert_eq!(decode(&p1.run().unwrap().1), want);
+        // 封存、删掉被取代的日志之后，旧计划靠手里的句柄照样读得出定计划那一刻的数据
+        assert_eq!(s.maintain(T0 + 200).unwrap(), 1);
+        SegStore::remove_superseded(&s.take_superseded());
+        assert_eq!(s.window_counts(), (1, 0));
+        let got = std::thread::spawn(move || p2.run().unwrap().1).join().unwrap();
+        assert_eq!(decode(&got), want);
+        assert_eq!(decode(&p3.run().unwrap().1), vec![(T0 + 20, 2), (T0 + 30, 3)]);
+        // 段 + 迟到数据的计划：执行前又封存了一次，新段里已经含迟到的那块，重复的不影响结果
+        s.append(0, 1, RS, &rows(&[(T0 + 50, 5)]), T0 + 201).unwrap();
+        let p6 = s.plan_read(0, 1, Some(RS), 0, u32::MAX).unwrap();
+        assert_eq!(s.maintain(T0 + 300).unwrap(), 1);
+        SegStore::remove_superseded(&s.take_superseded());
+        assert_eq!(
+            decode(&p6.run().unwrap().1),
+            vec![(T0 + 10, 1), (T0 + 20, 2), (T0 + 30, 3), (T0 + 40, 4), (T0 + 50, 5)]
+        );
+        // 封存之后定的计划只有段这一项；窗口过期删掉后读到空，不报错
+        let p5 = s.plan_read(0, 1, Some(RS), 0, u32::MAX).unwrap();
+        assert_eq!(s.expire(T0 + 5000), 1);
+        assert!(p5.run().unwrap().1.is_empty());
+        // 更早的计划手里还有日志的句柄，读到的是定计划那一刻的数据
+        assert_eq!(decode(&p4.run().unwrap().1), want);
     }
 
     #[test]

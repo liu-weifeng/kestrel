@@ -1,12 +1,34 @@
 //! 查询接口（设计 §9）：最小的 HTTP/1.1 GET + JSON。每个请求一条连接，答完即关。
+//!
+//! 只看内存的请求（objects、latest、stats）当场答。要读文件的（series、bursts、events）分两步：
+//! 这里在主线程校验参数、向 Store 取一个查询计划，包成 [`Job`] 交给查询线程去读文件；
+//! 查询线程返回一个 [`Finish`]，主线程拿它（需要时再看一眼 Store）得到最终的响应字节。
 
 use kestrel_proto::Kind;
-use kestrel_store::{ObjMeta, ObjState, Store, StoreError};
+use kestrel_store::{Event, ObjMeta, ObjState, Series, Store, StoreError};
 
 use crate::json;
 
 /// 请求头的上限；超过还没见到空行就断开。
 pub const MAX_HEADER: usize = 16 * 1024;
+
+/// 查询线程做完后交回主线程的收尾：给出完整的响应字节。大多数查询在查询线程里已经拼好了，
+/// 这一步只是把字节递出来；事件查询要在这里按对象 id 补上键。
+pub type Finish = Box<dyn FnOnce(&Store) -> Vec<u8> + Send>;
+/// 交给查询线程执行的部分：读文件、解码、拼 JSON。不碰 Store。
+pub type Job = Box<dyn FnOnce() -> Finish + Send>;
+
+/// [`handle`] 的结果。
+pub enum Reply {
+    /// 当场答完。
+    Now(Vec<u8>),
+    /// 要读文件，交给查询线程。
+    Later(Job),
+}
+
+fn ready(bytes: Vec<u8>) -> Finish {
+    Box::new(move |_: &Store| bytes)
+}
 
 /// 主循环提供给 `/api/v1/stats` 的服务端自身数据。
 pub struct ServerInfo {
@@ -27,6 +49,14 @@ pub struct ServerInfo {
     /// 后台封存最近一次、最慢一次花了多少毫秒（不占主循环）。
     pub seal_ms_last: u64,
     pub seal_ms_max: u64,
+    /// 交给查询线程的请求数、此刻还没答完的个数。
+    pub queries_async: u64,
+    pub queries_pending: usize,
+    /// 这类请求从收到到答复就绪，最近一次、最慢一次花了多少毫秒（含排队和读盘）。
+    pub query_ms_last: u64,
+    pub query_ms_max: u64,
+    /// 主循环在单个查询请求上（解析、定计划、收尾）最多被占了多少毫秒。
+    pub http_main_ms_max: u64,
 }
 
 pub struct Request {
@@ -113,6 +143,7 @@ pub fn response(status: u16, body: &str) -> Vec<u8> {
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let mut out = format!(
@@ -126,7 +157,7 @@ pub fn response(status: u16, body: &str) -> Vec<u8> {
     out
 }
 
-fn fail(status: u16, msg: &str) -> Vec<u8> {
+pub fn fail(status: u16, msg: &str) -> Vec<u8> {
     response(status, &json::obj(&[("error", json::s(msg))]))
 }
 
@@ -280,38 +311,32 @@ fn latest(store: &Store, req: &Request) -> Vec<u8> {
     response(200, &json::obj(&[("field", json::s(field)), ("total", json::int(total)), ("values", json::arr(&items))]))
 }
 
-fn series(store: &mut Store, req: &Request, now: u32) -> Vec<u8> {
-    let id = match object_param(store, req) {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
-    let to = match time_param(req, "to", now, now) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let from = match time_param(req, "from", to.saturating_sub(3600), now) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let points = match uint_param(req, "points", 600) {
-        Ok(v) => v.clamp(1, 100_000) as u32,
-        Err(e) => return e,
-    };
+fn series(store: &mut Store, req: &Request, now: u32) -> Result<Job, Vec<u8>> {
+    let id = object_param(store, req)?;
+    let to = time_param(req, "to", now, now)?;
+    let from = time_param(req, "from", to.saturating_sub(3600), now)?;
+    let points = uint_param(req, "points", 600)?.clamp(1, 100_000) as u32;
     let tier = match req.get("tier") {
         None => None,
         Some(v) => match v.parse::<usize>() {
             Ok(t) => Some(t),
-            Err(_) => return fail(400, "bad tier"),
+            Err(_) => return Err(fail(400, "bad tier")),
         },
     };
     let fields: Vec<String> = match req.get("fields") {
         Some(f) => f.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect(),
         None => Vec::new(),
     };
-    let sr = match store.query_series(id, &fields, from, to, points, tier, now) {
-        Ok(s) => s,
-        Err(e) => return store_fail(e),
-    };
+    let q = store.plan_series(id, &fields, from, to, points, tier, now).map_err(store_fail)?;
+    Ok(Box::new(move || {
+        ready(match q.run() {
+            Ok(sr) => render_series(id, from, to, &sr),
+            Err(e) => store_fail(e),
+        })
+    }))
+}
+
+fn render_series(id: u64, from: u32, to: u32, sr: &Series) -> Vec<u8> {
     let cols: Vec<String> = sr
         .cols
         .iter()
@@ -349,28 +374,25 @@ fn series(store: &mut Store, req: &Request, now: u32) -> Vec<u8> {
     )
 }
 
-fn bursts(store: &Store, req: &Request, now: u32) -> Vec<u8> {
-    let id = match object_param(store, req) {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
-    let to = match time_param(req, "to", now, now) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let from = match time_param(req, "from", 0, now) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
+fn bursts(store: &Store, req: &Request, now: u32) -> Result<Job, Vec<u8>> {
+    let id = object_param(store, req)?;
+    let to = time_param(req, "to", now, now)?;
+    let from = time_param(req, "from", 0, now)?;
     let with_data = req.get("data") != Some("0");
     let names: Vec<String> = match store.object(id) {
         Some(m) => m.schema.fields.iter().map(|f| f.name.clone()).collect(),
-        None => return fail(404, "no such object"),
+        None => return Err(fail(404, "no such object")),
     };
-    let segs = match store.query_bursts(id, from, to) {
-        Ok(s) => s,
-        Err(e) => return store_fail(e),
-    };
+    let q = store.plan_bursts(id, from, to).map_err(store_fail)?;
+    Ok(Box::new(move || {
+        ready(match q.run() {
+            Ok(segs) => render_bursts(id, &names, with_data, &segs),
+            Err(e) => store_fail(e),
+        })
+    }))
+}
+
+fn render_bursts(id: u64, names: &[String], with_data: bool, segs: &[kestrel_store::Segment]) -> Vec<u8> {
     let items: Vec<String> = segs
         .iter()
         .map(|sg| {
@@ -408,32 +430,29 @@ fn bursts(store: &Store, req: &Request, now: u32) -> Vec<u8> {
     response(200, &json::obj(&[("id", json::int(id)), ("bursts", json::arr(&items))]))
 }
 
-fn events(store: &mut Store, req: &Request, now: u32) -> Vec<u8> {
-    let to = match time_param(req, "to", now, now) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let from = match time_param(req, "from", to.saturating_sub(3600), now) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let limit = match uint_param(req, "limit", 1000) {
-        Ok(v) => v as usize,
-        Err(e) => return e,
-    };
+fn events(store: &mut Store, req: &Request, now: u32) -> Result<Job, Vec<u8>> {
+    let to = time_param(req, "to", now, now)?;
+    let from = time_param(req, "from", to.saturating_sub(3600), now)?;
+    let limit = uint_param(req, "limit", 1000)? as usize;
     let obj = if req.get("id").is_some() || req.get("key").is_some() {
-        match object_param(store, req) {
-            Ok(id) => Some(id),
-            Err(e) => return e,
-        }
+        Some(object_param(store, req)?)
     } else {
         None
     };
     // `to` 那一秒整个算在内。
-    let evs = match store.query_events(from as i64 * 1000, to as i64 * 1000 + 999, obj, limit) {
-        Ok(e) => e,
-        Err(e) => return store_fail(e),
-    };
+    let q = store.plan_events(from as i64 * 1000, to as i64 * 1000 + 999, obj, limit).map_err(store_fail)?;
+    Ok(Box::new(move || {
+        let res = q.run();
+        // 事件里只有对象 id，键要回到主线程查。
+        let fin: Finish = Box::new(move |store: &Store| match res {
+            Ok(evs) => render_events(store, &evs),
+            Err(e) => store_fail(e),
+        });
+        fin
+    }))
+}
+
+fn render_events(store: &Store, evs: &[Event]) -> Vec<u8> {
     let items: Vec<String> = evs
         .iter()
         .map(|e| {
@@ -492,6 +511,11 @@ fn stats(store: &Store, info: &ServerInfo, now: u32) -> Vec<u8> {
             ("tick_ms_max", json::int(info.tick_ms_max)),
             ("seal_ms_last", json::int(info.seal_ms_last)),
             ("seal_ms_max", json::int(info.seal_ms_max)),
+            ("queries_async", json::int(info.queries_async)),
+            ("queries_pending", json::int(info.queries_pending)),
+            ("query_ms_last", json::int(info.query_ms_last)),
+            ("query_ms_max", json::int(info.query_ms_max)),
+            ("http_main_ms_max", json::int(info.http_main_ms_max)),
             ("rows_ok", json::int(st.rows_ok)),
             ("rows_dup", json::int(st.rows_dup)),
             ("rows_rejected", json::int(st.rows_rejected)),
@@ -512,16 +536,20 @@ fn stats(store: &Store, info: &ServerInfo, now: u32) -> Vec<u8> {
     )
 }
 
-/// 处理一个请求，返回完整的响应字节。
-pub fn handle(store: &mut Store, info: &ServerInfo, req: &Request, now: u32) -> Vec<u8> {
+/// 处理一个请求：只看内存的当场答，要读文件的返回一个交给查询线程的任务。
+pub fn handle(store: &mut Store, info: &ServerInfo, req: &Request, now: u32) -> Reply {
+    let later = |r: Result<Job, Vec<u8>>| match r {
+        Ok(job) => Reply::Later(job),
+        Err(resp) => Reply::Now(resp),
+    };
     match req.path.as_str() {
-        "/api/v1/objects" => objects(store, req),
-        "/api/v1/latest" => latest(store, req),
-        "/api/v1/series" => series(store, req, now),
-        "/api/v1/bursts" => bursts(store, req, now),
-        "/api/v1/events" => events(store, req, now),
-        "/api/v1/stats" => stats(store, info, now),
-        _ => fail(404, "unknown path"),
+        "/api/v1/objects" => Reply::Now(objects(store, req)),
+        "/api/v1/latest" => Reply::Now(latest(store, req)),
+        "/api/v1/series" => later(series(store, req, now)),
+        "/api/v1/bursts" => later(bursts(store, req, now)),
+        "/api/v1/events" => later(events(store, req, now)),
+        "/api/v1/stats" => Reply::Now(stats(store, info, now)),
+        _ => Reply::Now(fail(404, "unknown path")),
     }
 }
 

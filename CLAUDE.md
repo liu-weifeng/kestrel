@@ -16,4 +16,6 @@
 - 封存后被取代的旧日志必须等下一次 `syncfs` 成功后才删（`take_superseded` → 同步 → `remove_superseded`），不要提前删。
 - `cargo build --release --examples` 不会重建 `kestreld`，要带 `--bins`。
 - C SDK 里往缓冲区写多个字段时每个 `put_*` 单独成句，不要写成 `a | b | c`（操作数求值顺序没有保证）。
+- 段存储里的层号不是固定的（全局一套在前，各类别自己的在后，快照层最后）：要读写某个对象的数据，层号从它的策略
+  （`Store::policy_of` → `Policy`，或 `LiveObj` 里的 `raw_tier` / `tiers`）取，不要写死 0 或 `1 + i`。
 - 不要在仓库里放 `target/` 产物。

@@ -5,9 +5,11 @@
 //! 行数 ×（u32 时间 + 字段数 × f64）。
 //!
 //! 文件超限或有过期片段时整体重写一次，按重要度留下最值得留的。
+//! 上限和保留期都可以设成 0（不限 / 永久）；两个都是 0 时文件只追加、从不重写。
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::crc;
@@ -147,40 +149,88 @@ pub fn read_all(path: &Path) -> io::Result<Vec<Segment>> {
     Ok(out)
 }
 
+/// 与 `[from, to]` 有交叠的片段，按文件里的顺序。只读每个片段的头，不相交的整个跳过，
+/// 所以文件很大（永久保留）时查一小段时间也不用把它读完。文件不存在返回空；遇到残缺的尾巴就停。
+pub fn read_range(path: &Path, from: u32, to: u32) -> io::Result<Vec<Segment>> {
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let total = f.metadata()?.len();
+    let mut out = Vec::new();
+    let mut pos = 0u64;
+    // 记录头 12 字节 + 体的前 8 字节（起、止）。
+    let mut hdr = [0u8; 20];
+    while total - pos >= 12 + BODY_FIXED as u64 {
+        f.read_exact_at(&mut hdr, pos)?;
+        if u32_at(&hdr, 0) != SEG_MAGIC {
+            break;
+        }
+        let len = u32_at(&hdr, 4) as u64;
+        if len < BODY_FIXED as u64 || total - pos - 12 < len {
+            break;
+        }
+        let (t_start, t_end) = (u32_at(&hdr, 12), u32_at(&hdr, 16));
+        if t_end >= from && t_start <= to {
+            let mut body = vec![0u8; len as usize];
+            f.read_exact_at(&mut body, pos + 12)?;
+            if crc::crc32(&body) != u32_at(&hdr, 8) {
+                break;
+            }
+            match decode_body(&body) {
+                Some(s) => out.push(s),
+                None => break,
+            }
+        }
+        pos += 12 + len;
+    }
+    Ok(out)
+}
+
 /// 文件超过 `max_bytes` 或有片段过期（结束时间早于 `now - keep`）时重写：
-/// 丢掉过期的，剩下的按重要度从高到低留到 `max_bytes` 的 3/4。返回是否重写了。
+/// 丢掉过期的；超限时剩下的按重要度从高到低留到 `max_bytes` 的 3/4。返回是否重写了。
+/// `max_bytes` 为 0 表示不设上限，`keep` 为 0 表示不过期。
 pub fn compact(path: &Path, max_bytes: u64, keep: u32, half_life: u32, now: u32) -> io::Result<bool> {
     let size = match fs::metadata(path) {
         Ok(m) => m.len(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
+    let over = max_bytes > 0 && size > max_bytes;
+    if !over && keep == 0 {
+        return Ok(false);
+    }
     let segs = read_all(path)?;
     let total = segs.len();
     let mut live: Vec<Segment> =
-        segs.into_iter().filter(|s| s.t_end.saturating_add(keep) >= now).collect();
-    if size <= max_bytes && live.len() == total {
+        segs.into_iter().filter(|s| keep == 0 || s.t_end.saturating_add(keep) >= now).collect();
+    if !over && live.len() == total {
         return Ok(false);
     }
-    live.sort_by(|a, b| {
-        b.importance(now, half_life)
-            .partial_cmp(&a.importance(now, half_life))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let budget = max_bytes / 4 * 3;
-    let mut used = 0u64;
     let mut kept = Vec::new();
-    for s in live {
-        let len = s.encoded_len() as u64;
-        if used + len > budget {
-            continue;
+    if over {
+        live.sort_by(|a, b| {
+            b.importance(now, half_life)
+                .partial_cmp(&a.importance(now, half_life))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let budget = max_bytes / 4 * 3;
+        let mut used = 0u64;
+        for s in live {
+            let len = s.encoded_len() as u64;
+            if used + len > budget {
+                continue;
+            }
+            used += len;
+            kept.push(s);
         }
-        used += len;
-        kept.push(s);
+    } else {
+        kept = live;
     }
     kept.sort_by_key(|s| s.t_start);
     let tmp = path.with_extension("burst.tmp");
-    let mut buf = Vec::with_capacity(used as usize);
+    let mut buf = Vec::new();
     for s in &kept {
         buf.extend_from_slice(&s.encode());
     }
@@ -252,5 +302,48 @@ mod tests {
         // 全部过期：清空。
         assert!(compact(&path, one * 4, 10, 86400 * 30, now).unwrap());
         assert!(read_all(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn zero_means_no_cap_and_no_expiry() {
+        let dir = tmpdir("burst-forever");
+        let path = dir.join("1.burst");
+        let now = 1_900_000_000; // 片段都是 6 年前的
+        for i in 0..5u32 {
+            append(&path, &seg(1_700_000_000 + 1000 * i, 10.0 + i as f32, 4)).unwrap();
+        }
+        // 不限大小、永久：从不重写
+        assert!(!compact(&path, 0, 0, 86400 * 30, now).unwrap());
+        assert_eq!(read_all(&path).unwrap().len(), 5);
+        // 有上限、永久：只按大小淘汰，再老也不因为年龄丢
+        let one = seg(0, 0.0, 4).encoded_len() as u64;
+        assert!(compact(&path, one * 4, 0, 86400 * 30, now).unwrap());
+        assert_eq!(read_all(&path).unwrap().len(), 3);
+        // 不限大小、有保留期：过期的丢掉，不过期的全留
+        append(&path, &seg(now - 100, 1.0, 4)).unwrap();
+        assert!(compact(&path, 0, 86400, 86400 * 30, now).unwrap());
+        let left = read_all(&path).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].t_start, now - 100);
+    }
+
+    #[test]
+    fn read_range_skips_segments_outside_the_range() {
+        let dir = tmpdir("burst-range");
+        let path = dir.join("1.burst");
+        assert!(read_range(&path, 0, u32::MAX).unwrap().is_empty());
+        let segs: Vec<Segment> = (0..4u32).map(|i| seg(1_700_000_000 + 1000 * i, 10.0, 3 + i as usize)).collect();
+        for s in &segs {
+            append(&path, s).unwrap();
+        }
+        assert_eq!(read_range(&path, 0, u32::MAX).unwrap(), segs);
+        // 第 1 个片段是 [+1000, +1040]
+        assert_eq!(read_range(&path, 1_700_001_040, 1_700_001_999).unwrap(), vec![segs[1].clone()]);
+        assert!(read_range(&path, 1_700_001_041, 1_700_001_999).unwrap().is_empty());
+        assert_eq!(read_range(&path, 1_700_002_000, u32::MAX).unwrap(), segs[2..].to_vec());
+        // 残缺的尾巴：前面完好的照常读出
+        let len = std::fs::metadata(&path).unwrap().len();
+        OpenOptions::new().write(true).open(&path).unwrap().set_len(len - 5).unwrap();
+        assert_eq!(read_range(&path, 0, u32::MAX).unwrap(), segs[..3].to_vec());
     }
 }

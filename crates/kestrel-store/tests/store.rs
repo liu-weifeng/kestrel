@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use kestrel_proto::{pack_values, FieldDef, Schema};
-use kestrel_store::{pick_tier, ObjState, PushError, Store, StoreCfg};
+use kestrel_store::{pick_tier, ClassCfg, ObjState, PushError, Store, StoreCfg, TierCfg};
 
 /// 60 的倍数，所以是 1 分钟桶的起点。
 const T0: u32 = 1_700_000_040;
@@ -390,4 +390,123 @@ fn planned_queries_run_on_another_thread_with_plan_time_data() {
     assert!(bursts.is_empty());
     // 现在再查就看得到新数据
     assert_eq!(s.query_series(id, &[], T0, T0 + 600, 600, Some(0), T0 + 180).unwrap().t.len(), 18);
+}
+
+#[test]
+fn classes_can_have_their_own_retention() {
+    let dir = tmpdir("classes");
+    let mut cfg = StoreCfg::default();
+    cfg.startup_grace = 0;
+    // fast 类：原始层留 6 小时，聚合层只有 1 分钟一层、留 1 小时。其余类别用默认的（原始层 2 小时）。
+    cfg.classes = vec![ClassCfg {
+        class: "fast".into(),
+        raw_span: Some(21600),
+        tiers: Some(vec![TierCfg { step: 60, slots: 60 }]),
+        ..ClassCfg::default()
+    }];
+    let mut s = Store::open(&dir, cfg.clone(), T0).unwrap();
+    let a = reg(&mut s, "vm/a", T0);
+    let b = reg(&mut s, "fast/a", T0);
+    // 3 小时的数据，每 120 秒落盘并维护一次
+    let mut ts = T0;
+    for i in 0..1080u32 {
+        push(&mut s, a, ts, 50.0, 1000 * i as u64, 1).unwrap();
+        push(&mut s, b, ts, 50.0, 1000 * i as u64, 1).unwrap();
+        if i % 12 == 11 {
+            s.flush_all(false, ts).unwrap();
+            s.tick(ts);
+        }
+        ts += 10;
+    }
+    let now = ts;
+    s.flush_all(false, now).unwrap();
+    s.tick(now);
+    assert!(dir.join("seg/class/fast/raw").is_dir());
+    assert!(dir.join("seg/class/fast/a60").is_dir());
+    assert!(!dir.join("seg/class/fast/a300").exists());
+
+    // 原始层：默认类别超过 2 小时的窗口已经删了，fast 类 3 小时的都在
+    let raw_a = s.query_series(a, &[], T0, now, 600, Some(0), now).unwrap();
+    let raw_b = s.query_series(b, &[], T0, now, 600, Some(0), now).unwrap();
+    assert!(raw_a.t[0] > T0 && raw_a.t[0] >= now - 7200 - 900, "first raw point of vm/a: {}", raw_a.t[0] - T0);
+    assert_eq!(raw_b.t.len(), 1080);
+    assert_eq!(raw_b.t[0], T0);
+    // 1 分钟层：默认类别留 1 天，全在；fast 类只留 1 小时
+    let agg_a = s.query_series(a, &[], T0, now, 600, Some(1), now).unwrap();
+    let agg_b = s.query_series(b, &[], T0, now, 600, Some(1), now).unwrap();
+    assert_eq!(agg_a.t[0], T0);
+    assert_eq!(agg_a.t.len(), 180);
+    assert!(agg_b.t[0] > T0 && agg_b.t[0] >= now - 3600 - 60 * 32, "first 1m bucket of fast/a: {}", agg_b.t[0] - T0);
+    // fast 类没有 5 分钟层
+    assert!(s.query_series(a, &[], T0, now, 600, Some(2), now).is_ok());
+    assert!(s.query_series(b, &[], T0, now, 600, Some(2), now).is_err());
+    // 自动选层：查 3 小时、要 600 个点，fast 类原始层覆盖得到，默认类别覆盖不到
+    assert_eq!(s.query_series(b, &[], T0, now, 600, None, now).unwrap().tier, 0);
+    assert_eq!(s.query_series(a, &[], T0, now, 600, None, now).unwrap().tier, 1);
+
+    // 重启后各自从自己的目录恢复：接着推，1 分钟层不重复计数
+    s.close(now).unwrap();
+    drop(s);
+    let mut s = Store::open(&dir, cfg, now).unwrap();
+    let b2 = reg(&mut s, "fast/a", now);
+    assert_eq!(b2, b);
+    push(&mut s, b, now, 50.0, 1_080_000, 1).unwrap();
+    let raw_b = s.query_series(b, &[], T0, now, 600, Some(0), now).unwrap();
+    assert_eq!(raw_b.t.len(), 1081);
+    let agg_b = s.query_series(b, &["cpu".to_string()], now - 600, now, 600, Some(1), now).unwrap();
+    assert!(agg_b.cols[0].count.iter().all(|c| *c <= 6), "{:?}", agg_b.cols[0].count);
+}
+
+#[test]
+fn bursts_kept_forever_survive_object_purge() {
+    let dir = tmpdir("burst-forever");
+    let mut cfg = StoreCfg::default();
+    cfg.startup_grace = 0;
+    cfg.retire_after = 1000;
+    cfg.purge_after = 100;
+    // keep 类：片段不设上限、永久保留。
+    cfg.classes = vec![ClassCfg {
+        class: "keep".into(),
+        burst_keep: Some(0),
+        burst_file_max: Some(0),
+        ..ClassCfg::default()
+    }];
+    let mut s = Store::open(&dir, cfg.clone(), T0).unwrap();
+    let k = reg(&mut s, "keep/a", T0);
+    let q = reg(&mut s, "keep/quiet", T0);
+    let v = reg(&mut s, "vm/a", T0);
+    let mut ts = T0;
+    for i in 0..53u32 {
+        // 第 40–42 个点是尖峰；keep/quiet 一直平稳
+        let cpu = if (40..43).contains(&i) { 500.0 } else { 50.0 + (i % 3) as f64 };
+        push(&mut s, k, ts, cpu, 1000 * i as u64, 1).unwrap();
+        push(&mut s, v, ts, cpu, 1000 * i as u64, 1).unwrap();
+        push(&mut s, q, ts, 50.0 + (i % 3) as f64, 1000 * i as u64, 1).unwrap();
+        ts += 10;
+    }
+    assert_eq!(s.query_bursts(k, 0, u32::MAX).unwrap().len(), 1);
+    assert_eq!(s.query_bursts(v, 0, u32::MAX).unwrap().len(), 1);
+    assert!(s.query_bursts(q, 0, u32::MAX).unwrap().is_empty());
+
+    // 三个对象都注销，过了 purge_after
+    for id in [k, q, v] {
+        s.gone(id, ts).unwrap();
+    }
+    s.tick(ts + 500);
+    // 默认类别：对象和片段一起删了。永久保留但没有片段的对象也删了。
+    assert!(s.object(v).is_none());
+    assert!(s.object(q).is_none());
+    // 永久保留且有片段：对象留着（退役状态），片段还查得到
+    assert_eq!(s.object(k).unwrap().state, ObjState::Retired);
+    assert_eq!(s.query_bursts(k, 0, u32::MAX).unwrap().len(), 1);
+    s.tick(ts + 600);
+    assert!(s.object(k).is_some());
+
+    // 重启后也一样
+    s.close(ts + 600).unwrap();
+    drop(s);
+    let mut s = Store::open(&dir, cfg, ts + 700).unwrap();
+    s.tick(ts + 800);
+    assert_eq!(s.objects().count(), 1);
+    assert_eq!(s.query_bursts(k, 0, u32::MAX).unwrap().len(), 1);
 }

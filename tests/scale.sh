@@ -16,7 +16,7 @@ HTTP=17411
 BIN=target/release
 API="http://127.0.0.1:$HTTP/api/v1"
 
-[ -x $BIN/kestreld ] && [ -x $BIN/examples/hostpush ] || { echo "先 cargo build --release --examples"; exit 2; }
+[ -x $BIN/kestreld ] && [ -x $BIN/examples/hostpush ] || { echo "先 cargo build --release --bins --examples"; exit 2; }
 rm -rf "$DATA"; mkdir -p "$DATA"
 DEV=$(basename "$(readlink -f "$(df --output=source "$DATA" | tail -1)")")
 TICK=$(getconf CLK_TCK)

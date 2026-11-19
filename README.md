@@ -24,7 +24,7 @@
 ## 验证
 
 ```sh
-cargo build --release --examples
+cargo build --release --bins --examples
 cargo test
 cc -std=c11 -Wall -Wextra -c sdk/c/kestrel.c -o /tmp/kestrel.o
 tests/e2e.sh /data/kestrel-e2e  # 约 2.5 分钟：查询接口、kill -9 重启恢复、突发片段、失联、正常退出

@@ -3,7 +3,7 @@
 #   起 kestreld 和 hostpush（1 秒间隔，100 个模拟对象）→ 查各查询接口 → kill -9 服务端再起，
 #   确认底层自动重连、数据不断、聚合层没有重复计数 → 确认突发片段 → SIGTERM 正常退出。
 #
-# 用法：tests/e2e.sh [数据目录]     （先 cargo build --release；要 curl 和 python3）
+# 用法：tests/e2e.sh [数据目录]     （先 cargo build --release --bins --examples；要 curl 和 python3）
 # 数据目录默认 /tmp/kestrel-e2e，每次运行前清空。端口用 17410 / 17411，不碰正式端口。
 set -u
 cd "$(dirname "$0")/.."
@@ -14,8 +14,8 @@ BIN=target/release
 API="http://127.0.0.1:$HTTP/api/v1"
 FAILS=0
 
-[ -x $BIN/kestreld ] || { echo "先 cargo build --release"; exit 2; }
-[ -x $BIN/examples/hostpush ] || cargo build --release --example hostpush || exit 2
+[ -x $BIN/kestreld ] || { echo "先 cargo build --release --bins --examples"; exit 2; }
+[ -x $BIN/examples/hostpush ] || { echo "先 cargo build --release --bins --examples"; exit 2; }
 rm -rf "$DATA"; mkdir -p "$DATA"
 
 ok()   { echo "  ok   $*"; }

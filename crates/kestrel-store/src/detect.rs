@@ -86,7 +86,8 @@ mod tests {
     fn warm(values: &[f64]) -> Detector {
         let cfg = DetectCfg::default();
         let mut d = Detector::default();
-        for _ in 0..20 {
+        // 至少 60 个点，超过半个窗口（30 个点）才开始打分。
+        for _ in 0..60 {
             for v in values {
                 d.update(*v, &cfg, false);
             }

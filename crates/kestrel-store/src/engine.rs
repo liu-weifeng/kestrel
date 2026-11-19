@@ -1414,7 +1414,7 @@ impl Store {
                 }
             }
         }
-        let mut cols: Vec<Col> = idx
+        let cols: Vec<Col> = idx
             .iter()
             .map(|i| {
                 let f = &meta.schema.fields[*i];

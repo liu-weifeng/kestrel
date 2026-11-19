@@ -1,7 +1,7 @@
 //! kestrel 存储引擎（设计 §4–§7）。
 //!
-//! - [`tsfile`]：每对象一个的分层环形文件。
-//! - [`cell`]：聚合单元。
+//! - [`seg`]：段存储——多个对象共用的、按时间窗口切分的顺序追加文件。
+//! - [`rows`]、[`cell`]：行与聚合单元的字节编码。
 //! - [`detect`]、[`burst`]：突发检测与片段文件。
 //! - [`events`]：事件日志。
 //! - [`registry`]：对象注册表。
@@ -16,14 +16,16 @@ pub mod detect;
 pub mod engine;
 pub mod events;
 pub mod registry;
-pub mod tsfile;
+pub mod rows;
+pub mod seg;
 
 pub use burst::Segment;
 pub use detect::DetectCfg;
 pub use engine::{pick_tier, Col, PushError, Series, Stats, Store, StoreCfg, StoreError};
 pub use events::Event;
 pub use registry::{class_of, ObjMeta, ObjState};
-pub use tsfile::{Layout, TierCfg};
+pub use rows::TierCfg;
+pub use seg::SegStats;
 
 #[cfg(test)]
 pub(crate) mod testutil {

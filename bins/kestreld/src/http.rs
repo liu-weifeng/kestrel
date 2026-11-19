@@ -22,6 +22,8 @@ pub struct ServerInfo {
     pub flush_ms_max: u64,
     pub sync_ms_last: u64,
     pub sync_ms_max: u64,
+    /// 周期维护（判失联、删过期窗口、封存）最慢一次花了多少毫秒。
+    pub tick_ms_max: u64,
 }
 
 pub struct Request {
@@ -464,6 +466,8 @@ fn stats(store: &Store, info: &ServerInfo, now: u32) -> Vec<u8> {
         }
     }
     let st = store.stats();
+    let sg = store.seg_stats();
+    let (windows, windows_open) = store.seg_windows();
     response(
         200,
         &json::obj(&[
@@ -482,6 +486,7 @@ fn stats(store: &Store, info: &ServerInfo, now: u32) -> Vec<u8> {
             ("flush_ms_max", json::int(info.flush_ms_max)),
             ("sync_ms_last", json::int(info.sync_ms_last)),
             ("sync_ms_max", json::int(info.sync_ms_max)),
+            ("tick_ms_max", json::int(info.tick_ms_max)),
             ("rows_ok", json::int(st.rows_ok)),
             ("rows_dup", json::int(st.rows_dup)),
             ("rows_rejected", json::int(st.rows_rejected)),
@@ -491,6 +496,13 @@ fn stats(store: &Store, info: &ServerInfo, now: u32) -> Vec<u8> {
             ("flush_errors", json::int(st.flush_errors)),
             ("loads", json::int(st.loads)),
             ("io_errors", json::int(st.io_errors)),
+            ("seg_windows", json::int(windows)),
+            ("seg_windows_open", json::int(windows_open)),
+            ("seg_blocks", json::int(sg.blocks)),
+            ("seg_bytes_appended", json::int(sg.bytes_appended)),
+            ("seg_seals", json::int(sg.seals)),
+            ("seg_bytes_sealed", json::int(sg.bytes_sealed)),
+            ("seg_windows_expired", json::int(sg.windows_expired)),
         ]),
     )
 }

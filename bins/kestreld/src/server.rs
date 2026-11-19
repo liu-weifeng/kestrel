@@ -144,6 +144,8 @@ pub struct Server {
     sync_efd: RawFd,
     /// 同步线程正在做的那一次落盘对应的确认标记；`None` = 空闲。
     in_sync: Option<Vec<AckMark>>,
+    /// 这次同步完成后可以删掉的旧日志（已被封存的新段取代）。
+    sync_superseded: Vec<std::path::PathBuf>,
     last_flush: u32,
     last_tick: u32,
     started: u32,
@@ -157,6 +159,7 @@ pub struct Server {
     sync_started: Option<Instant>,
     sync_ms_last: u64,
     sync_ms_max: u64,
+    tick_ms_max: u64,
 }
 
 fn spawn_syncer(dir: File, efd: RawFd) -> io::Result<Sender<()>> {
@@ -204,6 +207,7 @@ impl Server {
             sync_tx,
             sync_efd,
             in_sync: None,
+            sync_superseded: Vec::new(),
             last_flush: now,
             last_tick: now,
             started: now,
@@ -217,6 +221,7 @@ impl Server {
             sync_started: None,
             sync_ms_last: 0,
             sync_ms_max: 0,
+            tick_ms_max: 0,
         })
     }
 
@@ -246,7 +251,8 @@ impl Server {
             self.timers(now);
         }
         log!("stopping: flushing");
-        if let Err(e) = self.store.close() {
+        let now = (now_ms() / 1000) as u32;
+        if let Err(e) = self.store.close(now) {
             log!("final flush failed: {}", e);
         }
         // 收尾时直接在这里同步，不经同步线程。
@@ -357,6 +363,7 @@ impl Server {
             flush_ms_max: self.flush_ms_max,
             sync_ms_last: self.sync_ms_last,
             sync_ms_max: self.sync_ms_max,
+            tick_ms_max: self.tick_ms_max,
         };
         let conn = match self.conns[idx].as_mut() {
             Some(c) => c,
@@ -517,11 +524,15 @@ impl Server {
             Some(m) => m,
             None => return,
         };
+        let superseded = std::mem::take(&mut self.sync_superseded);
         if SYNC_FAILED.load(Ordering::SeqCst) {
             self.sync_errors += 1;
+            self.store.restore_superseded(superseded);
             log!("syncfs failed; not acknowledging this round");
             return;
         }
+        // 新段已经落盘，被它取代的旧日志现在可以删了。
+        Store::remove_superseded(&superseded);
         for m in marks {
             if let Some(s) = self.sessions.get_mut(&m.session) {
                 s.acked = s.acked.max(m.seq);
@@ -545,20 +556,22 @@ impl Server {
     fn timers(&mut self, now: u32) {
         if now.saturating_sub(self.last_tick) >= 5 {
             self.last_tick = now;
+            let began = Instant::now();
             self.store.tick(now);
+            self.tick_ms_max = self.tick_ms_max.max(began.elapsed().as_millis() as u64);
             self.reap_idle(now);
             self.sessions.retain(|_, s| now.saturating_sub(s.last_seen) <= SESSION_KEEP);
         }
         if now.saturating_sub(self.last_flush) >= self.cfg.store.flush_interval && self.in_sync.is_none() {
             self.last_flush = now;
-            self.flush();
+            self.flush(now);
         }
     }
 
     /// 落盘（§3.4 第 2 步）：写文件，记下各连接的序号，请同步线程做 `syncfs`。
-    fn flush(&mut self) {
+    fn flush(&mut self, now: u32) {
         let began = Instant::now();
-        let res = self.store.flush_all(false);
+        let res = self.store.flush_all(false, now);
         self.flush_ms_last = began.elapsed().as_millis() as u64;
         self.flush_ms_max = self.flush_ms_max.max(self.flush_ms_last);
         if let Err(e) = res {
@@ -582,9 +595,13 @@ impl Server {
                 marks.push(AckMark { idx: usize::MAX, gen: 0, session: *session, seq: s.recv_seq });
             }
         }
+        let superseded = self.store.take_superseded();
         if self.sync_tx.send(()).is_ok() {
             self.sync_started = Some(Instant::now());
+            self.sync_superseded = superseded;
             self.in_sync = Some(marks);
+        } else {
+            self.store.restore_superseded(superseded);
         }
     }
 

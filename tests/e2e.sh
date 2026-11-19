@@ -77,7 +77,7 @@ echo "== 等 30 秒（底层重连、重发、再落盘几轮）"
 sleep 30
 
 check "重启后：对象都回来了，没有被拒收的行" "$API/stats" \
-    "j['objects_live'] == 101 and j['acks'] > 0 and j['rows_rejected'] == 0 and j['io_errors'] == 0 and j['rows_dup']"
+    "j['objects_live'] == 101 and j['acks'] > 0 and j['rows_rejected'] == 0 and j['io_errors'] == 0"
 # 重启前后共约 90 秒，1 秒一个点：原始层应该连续，没有缺口（允许丢开头结尾各几个点）。
 check "重启后：原始层连续，崩溃前没落盘的由底层重发补上" "$API/series?key=sim/7&from=-80&to=-2&tier=0&fields=value" \
     "len(j['t']) >= 76 and all(b - a == 1 for a, b in zip(j['t'], j['t'][1:]))"
@@ -110,8 +110,7 @@ if kill -0 $SRV 2>/dev/null; then bad "10 秒内没退出"; else ok "已退出";
 trap - EXIT
 
 echo "== 资源"
-du -sh --apparent-size "$DATA/obj" | sed 's/^/  文件表观大小 /'
-du -sh "$DATA/obj" | sed 's/^/  实际占用     /'
+du -sh "$DATA/seg" | sed 's/^/  段存储占用 /'
 echo "== 服务端日志尾部"; tail -5 "$DATA/kestreld.log" | sed 's/^/  /'
 echo
 if [ $FAILS -eq 0 ]; then echo "全部通过"; else echo "$FAILS 项失败"; fi

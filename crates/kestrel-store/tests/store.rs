@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use kestrel_proto::{pack_values, FieldDef, Schema};
-use kestrel_store::{pick_tier, Layout, ObjState, PushError, Store, StoreCfg, TierCfg};
+use kestrel_store::{pick_tier, ObjState, PushError, Store, StoreCfg};
 
 /// 60 的倍数，所以是 1 分钟桶的起点。
 const T0: u32 = 1_700_000_040;
@@ -123,7 +123,7 @@ fn restart_recovers_open_buckets_without_double_counting() {
             push(&mut s, id, T0 + 10 * i, i as f64, 0, 1).unwrap();
         }
         // 普通落盘：原始行和已关闭的第一个桶写了，正在累积的第二个桶没写。
-        s.flush_all(false).unwrap();
+        s.flush_all(false, T0 + 80).unwrap();
         // 这两行只在内存里，随「崩溃」丢掉。
         push(&mut s, id, T0 + 90, 9.0, 0, 1).unwrap();
         push(&mut s, id, T0 + 100, 10.0, 0, 1).unwrap();
@@ -147,7 +147,7 @@ fn restart_recovers_open_buckets_without_double_counting() {
     assert_eq!(raw.t.len(), 12);
 
     // 正常关停再开：正在累积的桶从盘上接着用。
-    s.close().unwrap();
+    s.close(now).unwrap();
     drop(s);
     let mut s = Store::open(&dir, StoreCfg::default(), now).unwrap();
     let id = reg(&mut s, "vm/a", now);
@@ -255,7 +255,7 @@ fn object_lifecycle() {
     assert!(matches!(s.query_series(id, &[], T0, T0 + 60, 600, None, T0 + 500), Err(_)));
 
     // 重开以后也没有
-    s.close().unwrap();
+    s.close(T0 + 500).unwrap();
     drop(s);
     let s = Store::open(&dir, StoreCfg::default(), T0 + 600).unwrap();
     assert_eq!(s.objects().count(), 0);
@@ -274,29 +274,80 @@ fn rejects_bad_registrations() {
 
 #[test]
 fn tier_selection() {
-    let layout = Layout::new(
-        4,
-        TierCfg { step: 10, slots: 720 },
-        &[
-            TierCfg { step: 60, slots: 1440 },
-            TierCfg { step: 300, slots: 2016 },
-            TierCfg { step: 3600, slots: 2160 },
-            TierCfg { step: 86400, slots: 730 },
-        ],
-    );
+    // 10 秒间隔的对象在默认配置下的各层：(步长, 保留时长)
+    let tiers: Vec<(u32, u64)> =
+        vec![(10, 7200), (60, 86400), (300, 7 * 86400), (3600, 90 * 86400), (86400, 730 * 86400)];
     let now = T0;
     // 1 小时、600 点：原始层
-    assert_eq!(pick_tier(&layout, now - 3600, now, 600, now), 0);
+    assert_eq!(pick_tier(&tiers, now - 3600, now, 600, now), 0);
     // 1 小时、10 点：每点 6 分钟，用 5 分钟层
-    assert_eq!(pick_tier(&layout, now - 3600, now, 10, now), 2);
+    assert_eq!(pick_tier(&tiers, now - 3600, now, 10, now), 2);
     // 近 1 天、600 点：每点 143 秒，用 1 分钟层
-    assert_eq!(pick_tier(&layout, now - 86000, now, 600, now), 1);
+    assert_eq!(pick_tier(&tiers, now - 86000, now, 600, now), 1);
     // 7 天：5 分钟层
-    assert_eq!(pick_tier(&layout, now - 7 * 86400, now, 600, now), 2);
+    assert_eq!(pick_tier(&tiers, now - 7 * 86400, now, 600, now), 2);
     // 60 天：1 小时层
-    assert_eq!(pick_tier(&layout, now - 60 * 86400, now, 600, now), 3);
+    assert_eq!(pick_tier(&tiers, now - 60 * 86400, now, 600, now), 3);
     // 1 年：只有 1 天层覆盖得到
-    assert_eq!(pick_tier(&layout, now - 365 * 86400, now, 600, now), 4);
+    assert_eq!(pick_tier(&tiers, now - 365 * 86400, now, 600, now), 4);
     // 3 年：都覆盖不到，用最粗的
-    assert_eq!(pick_tier(&layout, now - 3 * 365 * 86400, now, 600, now), 4);
+    assert_eq!(pick_tier(&tiers, now - 3 * 365 * 86400, now, 600, now), 4);
+}
+
+/// 跑过几个窗口：封存、重启、快照恢复之后，各层的数据与一直不重启时一样。
+#[test]
+fn sealing_snapshots_and_restarts_keep_every_tier_consistent() {
+    let dir = tmpdir("seal");
+    let cfg = || {
+        let mut c = StoreCfg::default();
+        c.flush_interval = 30;
+        c.startup_grace = 0;
+        c
+    };
+    // 5000 秒 = 500 个点：原始层窗口 900 秒，1 分钟层窗口 1920 秒，都会封存几次。
+    let total = 500u32;
+    let mut s = Store::open(&dir, cfg(), T0).unwrap();
+    let mut id = reg(&mut s, "vm/a", T0);
+    for i in 0..total {
+        let ts = T0 + 10 * i;
+        push(&mut s, id, ts, (i % 60) as f64, 1000 * i as u64, 1).unwrap();
+        if i % 3 == 2 {
+            s.flush_all(false, ts).unwrap();
+            s.tick(ts);
+            Store::remove_superseded(&s.take_superseded());
+        }
+        // 中途「崩溃」两次、正常重启一次。
+        if i == 150 || i == 333 {
+            drop(s);
+            s = Store::open(&dir, cfg(), ts).unwrap();
+            id = reg(&mut s, "vm/a", ts);
+        }
+        if i == 250 {
+            s.close(ts).unwrap();
+            drop(s);
+            s = Store::open(&dir, cfg(), ts).unwrap();
+            id = reg(&mut s, "vm/a", ts);
+        }
+    }
+    let now = T0 + 10 * (total - 1);
+    assert!(s.seg_stats().seals >= 1 || s.seg_windows().0 > s.seg_windows().1, "应该已经有封存过的窗口");
+
+    // 崩溃时丢掉的只是最后一次落盘之后的点（底层会重发，这里没有重发），其余都在。
+    let raw = s.query_series(id, &["cpu".to_string()], T0, now, 600, Some(0), now).unwrap();
+    assert!(raw.t.len() >= 494 && raw.t.len() <= 500, "原始层 {} 个点", raw.t.len());
+    assert!(raw.t.windows(2).all(|w| w[0] < w[1]));
+
+    // 各聚合层的点数之和都等于原始层的点数：没有丢桶，也没有重复计数。
+    for tier in 1..=4usize {
+        let agg = s.query_series(id, &["cpu".to_string()], T0 - 86400, now, 600, Some(tier), now).unwrap();
+        let sum: u32 = agg.cols[0].count.iter().sum();
+        assert_eq!(sum as usize, raw.t.len(), "第 {} 层（步长 {}）的点数", tier, agg.step);
+        assert!(agg.t.windows(2).all(|w| w[0] < w[1]));
+    }
+    // 1 分钟层逐桶核对：每桶的点数等于原始层落在这个桶里的点数。
+    let agg = s.query_series(id, &["cpu".to_string()], T0, now, 600, Some(1), now).unwrap();
+    for (i, b) in agg.t.iter().enumerate() {
+        let n = raw.t.iter().filter(|t| **t >= *b && **t < *b + 60).count();
+        assert_eq!(agg.cols[0].count[i] as usize, n, "桶 {}", b);
+    }
 }

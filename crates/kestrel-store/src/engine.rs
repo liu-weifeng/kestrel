@@ -1,10 +1,10 @@
-//! Store：把注册表、分层文件、聚合、突发检测、事件日志串起来（设计 §2、§5、§6）。
+//! Store：把注册表、段存储、聚合、突发检测、事件日志串起来（设计 §2、§5、§6）。
 //!
 //! 不开线程、不取系统时间：当前时间由调用方传入，所有操作同步完成。
 //! `flush_all` 只写文件，不做 `syncfs`，同步与确认由服务端安排（§3.4）。
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -15,15 +15,18 @@ use crate::cell::Cell;
 use crate::detect::{DetectCfg, Detector};
 use crate::events::{Event, EventLog};
 use crate::registry::{ObjMeta, ObjState, Registry};
-use crate::tsfile::{self, AggRow, Layout, TierCfg};
+use crate::rows::{self, AggRow, TierCfg};
+use crate::seg::{SegStats, SegStore, TierSpec};
 
 /// 服务端自己产生的事件的来源名。
 pub const SELF_SOURCE: &str = "kestreld";
 
 #[derive(Clone, Debug)]
 pub struct StoreCfg {
-    /// 原始层覆盖的时长（秒）。
+    /// 原始层保留的时长（秒）。
     pub raw_span: u32,
+    /// 聚合层一个窗口（一个段文件）装多少个桶（§5.1）。
+    pub seg_rows: u32,
     /// 聚合层，从细到粗；每层步长是上一层的整数倍。步长不大于对象推送间隔的层对该对象不建。
     pub tiers: Vec<TierCfg>,
     /// 落盘周期（秒）。Store 自己不计时，只用它算恢复窗口。
@@ -55,6 +58,7 @@ impl Default for StoreCfg {
     fn default() -> StoreCfg {
         StoreCfg {
             raw_span: 7200,
+            seg_rows: 32,
             tiers: vec![
                 TierCfg { step: 60, slots: 1440 },
                 TierCfg { step: 300, slots: 2016 },
@@ -82,6 +86,9 @@ impl StoreCfg {
     pub fn validate(&self) -> Result<(), String> {
         if self.raw_span < 60 {
             return Err("raw_span must be at least 60 seconds".into());
+        }
+        if self.seg_rows == 0 {
+            return Err("seg_rows must be positive".into());
         }
         if self.flush_interval == 0 || self.partial_every == 0 {
             return Err("flush_interval and partial_every must be positive".into());
@@ -111,6 +118,32 @@ impl StoreCfg {
     /// 恢复时回看原始层的窗口（§5.5）。
     pub fn recover_window(&self) -> u32 {
         self.flush_interval.saturating_mul(self.partial_every.saturating_add(2))
+    }
+
+    /// 原始层一个窗口的长度（秒）。
+    pub fn raw_window(&self) -> u32 {
+        (self.raw_span / 8).max(60)
+    }
+
+    /// 这个间隔的对象用哪些聚合层（`tiers` 的下标）：步长大于间隔的那些。
+    pub fn tiers_for(&self, interval: u32) -> Vec<usize> {
+        (0..self.tiers.len()).filter(|i| self.tiers[*i].step > interval).collect()
+    }
+
+    /// 段存储各层的规格：0 = 原始层，`1 + i` = 第 i 个聚合层，最后一个 = 快照层。
+    fn seg_specs(&self) -> Vec<TierSpec> {
+        let mut v = vec![TierSpec { name: "raw".into(), window: self.raw_window(), span: self.raw_span as u64, seal: true }];
+        for t in &self.tiers {
+            v.push(TierSpec {
+                name: format!("a{}", t.step),
+                window: t.step.saturating_mul(self.seg_rows),
+                span: t.span(),
+                seal: true,
+            });
+        }
+        let w = self.recover_window();
+        v.push(TierSpec { name: "open".into(), window: w, span: 2 * w as u64, seal: false });
+        v
     }
 
     fn default_ttl(&self, interval: u32) -> u32 {
@@ -209,21 +242,28 @@ struct Acc {
     t: u32,
     t_last: u32,
     cells: Vec<Cell>,
-    /// 有内容还没写到盘上。
-    dirty: bool,
+    /// 上次写快照之后又变了。
+    dirty_snap: bool,
+    /// 当前内容还没作为这一层的行写出去过。
+    dirty_tier: bool,
 }
 
 impl Acc {
     fn empty(t: u32, nfields: usize) -> Acc {
-        Acc { t, t_last: 0, cells: vec![Cell::default(); nfields], dirty: false }
+        Acc { t, t_last: 0, cells: vec![Cell::default(); nfields], dirty_snap: false, dirty_tier: false }
     }
 
-    fn from_row(r: AggRow) -> Acc {
-        Acc { t: r.t, t_last: r.t_last, cells: r.cells, dirty: false }
+    /// `in_tier`：这一行是从本层读出来的（否则来自快照）。
+    fn from_row(r: AggRow, in_tier: bool) -> Acc {
+        Acc { t: r.t, t_last: r.t_last, cells: r.cells, dirty_snap: false, dirty_tier: !in_tier }
     }
 
     fn to_row(&self) -> AggRow {
         AggRow { t: self.t, t_last: self.t_last, cells: self.cells.clone() }
+    }
+
+    fn has_data(&self) -> bool {
+        self.t != 0 && self.t_last != 0
     }
 
     /// 并入一个原始行。`changed`：位 i 置位表示状态字段 i 相对上一点变了。
@@ -240,7 +280,8 @@ impl Acc {
             }
         }
         self.t_last = ts;
-        self.dirty = true;
+        self.dirty_snap = true;
+        self.dirty_tier = true;
     }
 }
 
@@ -255,10 +296,12 @@ struct BurstOpen {
 
 /// 一个已加载对象的内存状态（§5.3）。
 struct LiveObj {
-    ts_path: PathBuf,
     burst_path: PathBuf,
-    layout: Layout,
     interval: u32,
+    /// 这个对象用的聚合层：`cfg.tiers` 的下标，从细到粗。
+    tiers: Vec<usize>,
+    /// 各聚合层的步长，与 `tiers` 对应。
+    steps: Vec<u32>,
     kinds: Vec<Kind>,
     names: Vec<String>,
     floors: Vec<f64>,
@@ -267,9 +310,9 @@ struct LiveObj {
     last_ts: u32,
     /// 待写的原始行。
     pending: Vec<(u32, Vec<f64>)>,
-    /// `accs[k]` 对应布局里的第 `k + 1` 层。
+    /// `accs[k]` 对应 `tiers[k]`。
     accs: Vec<Acc>,
-    /// 已关闭、待写的桶：`(层号, 行)`。
+    /// 已关闭、待写的桶：`(k, 行)`。
     closed: Vec<(usize, AggRow)>,
     det: Vec<Detector>,
     /// 各累计量字段上一次的 `(累计值, 时间)`。
@@ -290,7 +333,7 @@ impl LiveObj {
     }
 
     fn has_unwritten(&self) -> bool {
-        !self.pending.is_empty() || !self.closed.is_empty() || self.accs.iter().any(|a| a.dirty)
+        !self.pending.is_empty() || !self.closed.is_empty() || self.accs.iter().any(|a| a.dirty_snap)
     }
 }
 
@@ -321,69 +364,153 @@ fn track_states(
     changed
 }
 
-/// 把对象的待写数据写进文件（§5.3）。`partial`：连正在累积的桶也写。
-/// 顺序固定为先原始行后聚合行，恢复依赖这一点（§5.5）。
-fn flush_obj(o: &mut LiveObj, partial: bool) -> io::Result<()> {
-    if o.pending.is_empty() && o.closed.is_empty() && !(partial && o.accs.iter().any(|a| a.dirty)) {
-        return Ok(());
+/// 一次落盘写到什么程度。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlushMode {
+    /// 待写的原始行、已关闭的桶。
+    Normal,
+    /// 另外把各层正在累积的桶写成一行快照（§5.5）。
+    Snapshot,
+    /// 另外把各层正在累积的桶作为各层自己的行写出去（对象卸载、服务关停时）。
+    Final,
+}
+
+/// 把对象的待写数据追加进段存储（§5.3）。原始行先于聚合行，恢复依赖这一点（§5.5）。
+/// 这里只进段存储的写缓冲；写文件在 `Store::flush_all` 末尾统一做。
+fn flush_obj(seg: &mut SegStore, id: u64, o: &mut LiveObj, mode: FlushMode, now: u32) -> io::Result<()> {
+    let nf = o.kinds.len();
+    if !o.pending.is_empty() {
+        let mut buf = Vec::with_capacity(o.pending.len() * rows::raw_size(nf));
+        for (ts, vals) in &o.pending {
+            rows::encode_raw(*ts, vals, nf, &mut buf);
+        }
+        seg.append(0, id, rows::raw_size(nf), &buf, now)?;
+        o.pending.clear();
     }
-    let file = fs::OpenOptions::new().read(true).write(true).open(&o.ts_path)?;
-    for (ts, vals) in &o.pending {
-        tsfile::write_raw(&file, &o.layout, *ts, vals)?;
-    }
-    for (tier, row) in &o.closed {
-        tsfile::write_agg(&file, &o.layout, *tier, row)?;
-    }
-    if partial {
+    if !o.closed.is_empty() {
         for k in 0..o.accs.len() {
-            if o.accs[k].t != 0 && o.accs[k].dirty {
-                let row = o.accs[k].to_row();
-                tsfile::write_agg(&file, &o.layout, k + 1, &row)?;
-                o.accs[k].dirty = false;
+            let mut buf = Vec::new();
+            for (kk, row) in &o.closed {
+                if *kk == k {
+                    rows::encode_agg(row, nf, &mut buf);
+                }
+            }
+            if !buf.is_empty() {
+                seg.append(1 + o.tiers[k], id, rows::agg_size(nf), &buf, now)?;
+            }
+        }
+        o.closed.clear();
+    }
+    match mode {
+        FlushMode::Normal => {}
+        FlushMode::Snapshot => {
+            if o.accs.iter().any(|a| a.dirty_snap) {
+                let snap: Vec<(u32, AggRow)> = (0..o.accs.len())
+                    .filter(|k| o.accs[*k].has_data())
+                    .map(|k| (o.steps[k], o.accs[k].to_row()))
+                    .collect();
+                let mut buf = Vec::new();
+                rows::encode_snapshot(now, &snap, nf, &mut buf);
+                let open_tier = seg.tier_named("open").unwrap_or(0);
+                seg.append(open_tier, id, buf.len(), &buf, now)?;
+                for a in &mut o.accs {
+                    a.dirty_snap = false;
+                }
+            }
+        }
+        FlushMode::Final => {
+            for k in 0..o.accs.len() {
+                if o.accs[k].has_data() && o.accs[k].dirty_tier {
+                    let mut buf = Vec::new();
+                    rows::encode_agg(&o.accs[k].to_row(), nf, &mut buf);
+                    seg.append(1 + o.tiers[k], id, rows::agg_size(nf), &buf, now)?;
+                }
+                o.accs[k].dirty_snap = false;
+                o.accs[k].dirty_tier = false;
             }
         }
     }
-    o.pending.clear();
-    o.closed.clear();
     Ok(())
 }
 
+fn read_raw(seg: &SegStore, id: u64, nf: usize, from: u32, to: u32) -> io::Result<Vec<(u32, Vec<f64>)>> {
+    let rs = rows::raw_size(nf);
+    let (_, bytes) = seg.read(0, id, Some(rs), from, to)?;
+    Ok(bytes.chunks_exact(rs).map(|r| rows::decode_raw(r, nf)).collect())
+}
+
+/// 聚合层里桶起点在 `[from 所在的桶, to]` 之间的行。`ci` 是 `cfg.tiers` 的下标。
+fn read_agg(seg: &SegStore, id: u64, nf: usize, ci: usize, step: u32, from: u32, to: u32) -> io::Result<Vec<AggRow>> {
+    let rs = rows::agg_size(nf);
+    let (_, bytes) = seg.read(1 + ci, id, Some(rs), from - from % step, to)?;
+    Ok(bytes.chunks_exact(rs).map(|r| rows::decode_agg(r, nf)).collect())
+}
+
+/// 恢复时取一个桶：本层里的行与快照里的行，哪个累积得更靠后用哪个；都没有就是空桶。
+fn load_bucket(
+    seg: &SegStore,
+    id: u64,
+    nf: usize,
+    ci: usize,
+    step: u32,
+    b: u32,
+    snap: &[(u32, AggRow)],
+) -> io::Result<Acc> {
+    let tier_row = read_agg(seg, id, nf, ci, step, b, b)?.into_iter().find(|r| r.t == b);
+    let snap_row = snap.iter().find(|(s, r)| *s == step && r.t == b).map(|(_, r)| r.clone());
+    Ok(match (tier_row, snap_row) {
+        (Some(t), Some(s)) => {
+            if s.t_last > t.t_last {
+                Acc::from_row(s, false)
+            } else {
+                Acc::from_row(t, true)
+            }
+        }
+        (Some(t), None) => Acc::from_row(t, true),
+        (None, Some(s)) => Acc::from_row(s, false),
+        (None, None) => Acc::empty(b, nf),
+    })
+}
+
 /// 崩溃恢复（§5.5）：找到最新的原始行，用窗口内的原始行把各聚合层补齐。
-fn recover(file: &File, o: &mut LiveObj, cfg: &StoreCfg, now: u32) -> io::Result<()> {
-    let nf = o.layout.nfields;
-    let last = tsfile::find_last_raw(file, &o.layout, now.saturating_add(cfg.max_skew))?;
+fn recover(seg: &SegStore, id: u64, o: &mut LiveObj, cfg: &StoreCfg, now: u32) -> io::Result<()> {
+    let nf = o.kinds.len();
+    let snap = match seg.tier_named("open") {
+        Some(t) => match seg.last_row(t, id, u32::MAX)? {
+            Some(row) => rows::decode_snapshot(&row, nf),
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let last = seg.last_row(0, id, now.saturating_add(cfg.max_skew))?;
     let l = match last {
-        Some(l) => l,
-        None => {
-            // 原始层里已经没有有效数据（停了超过 raw_span）。各层当前桶如果在盘上就接着用。
+        Some(row) if row.len() == rows::raw_size(nf) => rows::row_ts(&row),
+        _ => {
+            // 原始层里已经没有它的数据（停了超过 raw_span）。各层当前桶如果在盘上就接着用。
             for k in 0..o.accs.len() {
-                let tstep = o.layout.tiers[k + 1].step;
-                let b = now - now % tstep;
-                if let Some(r) = tsfile::read_agg(file, &o.layout, k + 1, b, b)?.pop() {
-                    if r.t_last > o.last_ts {
-                        o.last_ts = r.t_last;
-                    }
-                    o.accs[k] = Acc::from_row(r);
+                let step = o.steps[k];
+                let b = now - now % step;
+                let acc = load_bucket(seg, id, nf, o.tiers[k], step, b, &snap)?;
+                if acc.t_last > o.last_ts {
+                    o.last_ts = acc.t_last;
                 }
+                o.accs[k] = acc;
             }
             return Ok(());
         }
     };
     o.last_ts = l;
     let from = l.saturating_sub(cfg.recover_window());
-    let raws = tsfile::read_raw(file, &o.layout, from, l)?;
+    let raws = read_raw(seg, id, nf, from, l)?;
     for k in 0..o.accs.len() {
-        let tier = k + 1;
-        let tstep = o.layout.tiers[tier].step;
-        let b_last = l - l % tstep;
-        let mut b = from - from % tstep;
+        let step = o.steps[k];
+        let b_last = l - l % step;
+        let mut b = from - from % step;
         let mut prev: Vec<Option<u32>> = vec![None; nf];
         loop {
-            let mut acc = match tsfile::read_agg(file, &o.layout, tier, b, b)?.pop() {
-                Some(r) => Acc::from_row(r),
-                None => Acc::empty(b, nf),
-            };
-            let end = b as u64 + tstep as u64;
+            let mut acc = load_bucket(seg, id, nf, o.tiers[k], step, b, &snap)?;
+            let before = acc.t_last;
+            let end = b as u64 + step as u64;
             for (t, vals) in &raws {
                 if *t < b || *t as u64 >= end {
                     continue;
@@ -398,10 +525,11 @@ fn recover(file: &File, o: &mut LiveObj, cfg: &StoreCfg, now: u32) -> io::Result
                 o.accs[k] = acc;
                 break;
             }
-            if acc.dirty && b != 0 {
-                tsfile::write_agg(file, &o.layout, tier, &acc.to_row())?;
+            // 已经过去的桶：补进了东西，或者只在快照里有，就作为本层的行写出去。
+            if acc.has_data() && (acc.t_last != before || acc.dirty_tier) {
+                o.closed.push((k, acc.to_row()));
             }
-            b += tstep;
+            b += step;
         }
     }
     if let Some((_, vals)) = raws.last() {
@@ -413,24 +541,25 @@ fn recover(file: &File, o: &mut LiveObj, cfg: &StoreCfg, now: u32) -> io::Result
     Ok(())
 }
 
-/// 选层（§5.4）：覆盖得到 `from` 的层里，步长不大于 `(to - from) / points` 的最粗一层
-/// （返回的点数不少于期望值）；没有这样的层就用覆盖得到的最细一层；都覆盖不到用最粗一层。
-pub fn pick_tier(layout: &Layout, from: u32, to: u32, points: u32, now: u32) -> usize {
+/// 选层（§5.4）。`tiers` 是这个对象的各层 `(步长, 保留时长)`，从细到粗，第 0 个是原始层。
+/// 覆盖得到 `from` 的层里，步长不大于 `(to - from) / points` 的最粗一层（返回的点数不少于期望值）；
+/// 没有这样的层就用覆盖得到的最细一层；都覆盖不到用最粗一层。
+pub fn pick_tier(tiers: &[(u32, u64)], from: u32, to: u32, points: u32, now: u32) -> usize {
     let want = to.saturating_sub(from) / points.max(1);
     let mut finest_cover: Option<usize> = None;
     let mut pick: Option<usize> = None;
-    for (i, t) in layout.tiers.iter().enumerate() {
-        let oldest = (now as u64).saturating_sub(t.span());
+    for (i, (step, span)) in tiers.iter().enumerate() {
+        let oldest = (now as u64).saturating_sub(*span);
         if oldest <= from as u64 {
             if finest_cover.is_none() {
                 finest_cover = Some(i);
             }
-            if t.step <= want {
+            if *step <= want {
                 pick = Some(i);
             }
         }
     }
-    pick.or(finest_cover).unwrap_or(layout.tiers.len() - 1)
+    pick.or(finest_cover).unwrap_or(tiers.len().saturating_sub(1))
 }
 
 fn check_key(key: &str) -> Result<(), StoreError> {
@@ -451,6 +580,7 @@ pub struct Store {
     dir: PathBuf,
     reg: Registry,
     live: HashMap<u64, LiveObj>,
+    seg: SegStore,
     events: EventLog,
     stats: Stats,
     last_gc: u32,
@@ -462,12 +592,15 @@ impl Store {
         cfg.validate().map_err(StoreError::Invalid)?;
         fs::create_dir_all(dir.join("obj"))?;
         let reg = Registry::open(&dir.join("registry.log"), now)?;
+        let seal_delay = cfg.max_skew.saturating_add(cfg.flush_interval.saturating_mul(2));
+        let seg = SegStore::open(&dir.join("seg"), cfg.seg_specs(), seal_delay, now)?;
         let events = EventLog::open(&dir.join("events"))?;
         Ok(Store {
             cfg,
             dir: dir.to_path_buf(),
             reg,
             live: HashMap::new(),
+            seg,
             events,
             stats: Stats::default(),
             last_gc: 0,
@@ -485,6 +618,29 @@ impl Store {
 
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+
+    pub fn seg_stats(&self) -> &SegStats {
+        self.seg.stats()
+    }
+
+    /// 段存储里现有的窗口数与其中还有日志（未封存）的窗口数。
+    pub fn seg_windows(&self) -> (usize, usize) {
+        self.seg.window_counts()
+    }
+
+    /// 取出已被新段取代的旧日志清单。在发起 `syncfs` **之前**取，同步成功后调
+    /// [`Store::remove_superseded`] 删掉；同步失败则 [`Store::restore_superseded`] 放回去。
+    pub fn take_superseded(&mut self) -> Vec<PathBuf> {
+        self.seg.take_superseded()
+    }
+
+    pub fn restore_superseded(&mut self, paths: Vec<PathBuf>) {
+        self.seg.restore_superseded(paths)
+    }
+
+    pub fn remove_superseded(paths: &[PathBuf]) {
+        SegStore::remove_superseded(paths)
     }
 
     /// 已加载（占内存）的对象数。
@@ -622,48 +778,29 @@ impl Store {
         Ok(id)
     }
 
-    /// 把对象加载进内存：文件不存在就新建，存在就做恢复（§5.5）。
+    /// 把对象加载进内存，并从段存储恢复它的状态（§5.5）。
     fn ensure_loaded(&mut self, id: u64, now: u32) -> Result<(), StoreError> {
         if self.live.contains_key(&id) {
             return Ok(());
         }
-        let ts_path = self.obj_path(id, "ts");
         let burst_path = self.obj_path(id, "burst");
         let meta = self.reg.get(id).ok_or(StoreError::NotFound)?;
         let nf = meta.schema.fields.len();
-        let fp = meta.schema.fingerprint();
         let interval = meta.interval;
-
-        let (file, layout) = if ts_path.exists() {
-            let (file, layout, file_fp) = tsfile::open(&ts_path, true)?;
-            if file_fp != fp || layout.nfields != nf || layout.raw().step != interval {
-                return Err(StoreError::Invalid(format!("{} does not match the registered schema", ts_path.display())));
-            }
-            (file, layout)
-        } else {
-            if let Some(parent) = ts_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let raw_slots = ((self.cfg.raw_span as u64 + interval as u64 - 1) / interval as u64).max(16) as u32;
-            let aggs: Vec<TierCfg> = self.cfg.tiers.iter().copied().filter(|t| t.step > interval).collect();
-            let layout = Layout::new(nf, TierCfg { step: interval, slots: raw_slots }, &aggs);
-            let file = tsfile::create(&ts_path, &layout, fp)?;
-            (file, layout)
-        };
-
-        let ntiers = layout.tiers.len();
+        let tiers = self.cfg.tiers_for(interval);
+        let steps: Vec<u32> = tiers.iter().map(|i| self.cfg.tiers[*i].step).collect();
         let mut o = LiveObj {
-            ts_path,
             burst_path,
-            layout,
             interval,
+            accs: tiers.iter().map(|_| Acc::empty(0, nf)).collect(),
+            tiers,
+            steps,
             kinds: Vec::new(),
             names: Vec::new(),
             floors: Vec::new(),
             noburst: Vec::new(),
             last_ts: 0,
             pending: Vec::new(),
-            accs: (1..ntiers).map(|_| Acc::empty(0, nf)).collect(),
             closed: Vec::new(),
             det: vec![Detector::default(); nf],
             ctr: vec![None; nf],
@@ -673,7 +810,7 @@ impl Store {
             flushes: 0,
         };
         o.apply_schema(&meta.schema);
-        recover(&file, &mut o, &self.cfg, now)?;
+        recover(&self.seg, id, &mut o, &self.cfg, now)?;
         let last_ts = o.last_ts;
         self.live.insert(id, o);
         if let Some(m) = self.reg.get_mut(id) {
@@ -734,7 +871,7 @@ impl Store {
             if ts <= o.last_ts {
                 return Err(PushError::Duplicate);
             }
-            if ts > now.saturating_add(cfg.max_skew) || ts64 + o.layout.raw().span() <= now as u64 {
+            if ts > now.saturating_add(cfg.max_skew) || ts64 + cfg.raw_span as u64 <= now as u64 {
                 return Err(PushError::OutOfRange);
             }
 
@@ -774,12 +911,12 @@ impl Store {
 
             // 精简：并进每个聚合层正在累积的桶，跨桶时关闭旧桶。
             for k in 0..o.accs.len() {
-                let tstep = o.layout.tiers[k + 1].step;
+                let tstep = o.steps[k];
                 let b = ts - ts % tstep;
                 if o.accs[k].t != b {
-                    if o.accs[k].t != 0 && o.accs[k].dirty {
+                    if o.accs[k].has_data() && o.accs[k].dirty_tier {
                         let closed_row = o.accs[k].to_row();
-                        o.closed.push((k + 1, closed_row));
+                        o.closed.push((k, closed_row));
                     }
                     o.accs[k] = Acc::empty(b, nf);
                 }
@@ -855,8 +992,8 @@ impl Store {
             o.latest = row.clone();
             o.pending.push((ts, row));
             o.last_ts = ts;
-            // 落盘一直失败时不让待写队列无限长：只留原始层放得下的量。
-            let cap = o.layout.raw().slots as usize;
+            // 落盘一直失败时不让待写队列无限长：只留原始层保留期内的量。
+            let cap = (cfg.raw_span / step.max(1)).max(16) as usize;
             if o.pending.len() > cap {
                 let cut = o.pending.len() - cap;
                 o.pending.drain(..cut);
@@ -910,9 +1047,8 @@ impl Store {
                 Some(o) => o,
                 None => return Ok(()),
             };
-            flush_obj(o, false)?;
-            let (file, _, _) = tsfile::open(&o.ts_path, false)?;
-            let rows = tsfile::read_raw(&file, &o.layout, b.t_start, t_end)?;
+            flush_obj(&mut self.seg, id, o, FlushMode::Normal, now)?;
+            let rows = read_raw(&self.seg, id, o.kinds.len(), b.t_start, t_end)?;
             let seg = Segment {
                 t_start: rows.first().map(|r| r.0).unwrap_or(b.t_start),
                 t_end,
@@ -923,6 +1059,9 @@ impl Store {
                 nfields: o.kinds.len(),
                 rows,
             };
+            if let Some(parent) = o.burst_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
             burst::append(&o.burst_path, &seg)?;
             if fs::metadata(&o.burst_path)?.len() > self.cfg.burst_file_max {
                 burst::compact(
@@ -980,9 +1119,9 @@ impl Store {
     }
 
     /// 写完并从内存里卸掉。
-    fn unload(&mut self, id: u64) -> io::Result<()> {
+    fn unload(&mut self, id: u64, now: u32) -> io::Result<()> {
         if let Some(mut o) = self.live.remove(&id) {
-            flush_obj(&mut o, true)?;
+            flush_obj(&mut self.seg, id, &mut o, FlushMode::Final, now)?;
         }
         Ok(())
     }
@@ -992,7 +1131,7 @@ impl Store {
             Some(m) if m.state != ObjState::Retired => {}
             _ => return Ok(()),
         }
-        if self.unload(id).is_err() {
+        if self.unload(id, now).is_err() {
             self.stats.io_errors += 1;
         }
         self.reg.retire(id, now)?;
@@ -1031,7 +1170,7 @@ impl Store {
             }
         }
         for id in stale {
-            if self.unload(id).is_err() {
+            if self.unload(id, now).is_err() {
                 self.stats.io_errors += 1;
             }
             self.set_state(id, ObjState::Stale, now);
@@ -1043,11 +1182,15 @@ impl Store {
             }
         }
         for id in purge {
-            let _ = fs::remove_file(self.obj_path(id, "ts"));
+            // 时序数据在共享的段文件里，随窗口过期；这里只有片段文件要删。
             let _ = fs::remove_file(self.obj_path(id, "burst"));
             if self.reg.remove(id).is_err() {
                 self.stats.io_errors += 1;
             }
+        }
+        // 段存储：删过期窗口、封存到期窗口。
+        if self.seg.maintain(now).is_err() {
+            self.stats.io_errors += 1;
         }
         if now.saturating_sub(self.last_gc) >= 3600 {
             self.last_gc = now;
@@ -1058,21 +1201,33 @@ impl Store {
     }
 
     /// 把所有已加载对象的待写数据写进文件，并刷事件日志。不做 `syncfs`。
-    /// 有任何一个对象写失败就返回错误（它的数据留在内存里，下次再写）。
-    pub fn flush_all(&mut self, force_partial: bool) -> io::Result<()> {
+    /// 有写失败就返回错误（数据留在内存里，下次再写）。`now` 是当前时间。
+    pub fn flush_all(&mut self, final_rows: bool, now: u32) -> io::Result<()> {
         let every = self.cfg.partial_every;
         let mut first_err: Option<io::Error> = None;
-        for o in self.live.values_mut() {
-            if !o.has_unwritten() {
+        for (id, o) in self.live.iter_mut() {
+            if !final_rows && !o.has_unwritten() {
                 continue;
             }
             o.flushes = o.flushes.wrapping_add(1);
-            let partial = force_partial || o.flushes % every == 0;
-            if let Err(e) = flush_obj(o, partial) {
+            let mode = if final_rows {
+                FlushMode::Final
+            } else if o.flushes % every == 0 {
+                FlushMode::Snapshot
+            } else {
+                FlushMode::Normal
+            };
+            if let Err(e) = flush_obj(&mut self.seg, *id, o, mode, now) {
                 self.stats.flush_errors += 1;
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
+            }
+        }
+        if let Err(e) = self.seg.flush_writes() {
+            self.stats.flush_errors += 1;
+            if first_err.is_none() {
+                first_err = Some(e);
             }
         }
         if let Err(e) = self.events.flush() {
@@ -1087,13 +1242,14 @@ impl Store {
         }
     }
 
-    /// 关停前调用：连正在累积的桶一起写完。
-    pub fn close(&mut self) -> io::Result<()> {
-        self.flush_all(true)
+    /// 关停前调用：连各层正在累积的桶一起写完。
+    pub fn close(&mut self, now: u32) -> io::Result<()> {
+        self.flush_all(true, now)
     }
 
     /// 读一个对象的若干字段在 `[from, to]` 的数据（§5.4）。`fields` 为空表示全部。
     /// `tier` 为 `None` 时按 `points`（期望点数）自动选层。
+    #[allow(clippy::too_many_arguments)]
     pub fn query_series(
         &mut self,
         id: u64,
@@ -1105,9 +1261,11 @@ impl Store {
         now: u32,
     ) -> Result<Series, StoreError> {
         let meta = self.reg.get(id).ok_or(StoreError::NotFound)?;
+        let nf = meta.schema.fields.len();
+        let interval = meta.interval;
         let mut idx: Vec<usize> = Vec::new();
         if fields.is_empty() {
-            idx.extend(0..meta.schema.fields.len());
+            idx.extend(0..nf);
         } else {
             for f in fields {
                 match meta.schema.field_index(f) {
@@ -1134,32 +1292,47 @@ impl Store {
             })
             .collect();
 
-        // 在线对象先把内存里的写进文件，读路径就只有读文件一种。
-        if let Some(o) = self.live.get_mut(&id) {
-            flush_obj(o, true)?;
+        // 这个对象的各层：原始层 + 步长大于间隔的聚合层。
+        let obj_tiers = self.cfg.tiers_for(interval);
+        let mut tier_list: Vec<(u32, u64)> = vec![(interval, self.cfg.raw_span as u64)];
+        for ci in &obj_tiers {
+            tier_list.push((self.cfg.tiers[*ci].step, self.cfg.tiers[*ci].span()));
         }
-        let path = self.obj_path(id, "ts");
-        let (file, layout, _) = match tsfile::open(&path, false) {
-            Ok(x) => x,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(StoreError::NotFound),
-            Err(e) => return Err(StoreError::Io(e)),
-        };
         let tier = match tier {
-            Some(t) if t < layout.tiers.len() => t,
+            Some(t) if t < tier_list.len() => t,
             Some(_) => return Err(StoreError::Invalid("no such tier".into())),
-            None => pick_tier(&layout, from, to, points, now),
+            None => pick_tier(&tier_list, from, to, points, now),
         };
-        let step = layout.tiers[tier].step;
+        let step = tier_list[tier].0;
+
+        // 在线对象先把待写的行追加进段存储（只进写缓冲），读路径就只有段存储一种；
+        // 聚合层正在累积的桶直接从内存里补上。
+        if let Some(o) = self.live.get_mut(&id) {
+            flush_obj(&mut self.seg, id, o, FlushMode::Normal, now)?;
+        }
         let mut t = Vec::new();
         if tier == 0 {
-            for (ts, vals) in tsfile::read_raw(&file, &layout, from, to)? {
+            for (ts, vals) in read_raw(&self.seg, id, nf, from, to)? {
                 t.push(ts);
                 for (c, i) in cols.iter_mut().zip(idx.iter()) {
                     c.v.push(vals[*i]);
                 }
             }
         } else {
-            for row in tsfile::read_agg(&file, &layout, tier, from, to)? {
+            let k = tier - 1;
+            let mut rows_out = read_agg(&self.seg, id, nf, obj_tiers[k], step, from, to)?;
+            if let Some(o) = self.live.get(&id) {
+                if let Some(acc) = o.accs.get(k) {
+                    if acc.has_data() && acc.t >= from - from % step && acc.t <= to {
+                        let row = acc.to_row();
+                        match rows_out.binary_search_by_key(&row.t, |r| r.t) {
+                            Ok(p) => rows_out[p] = row,
+                            Err(p) => rows_out.insert(p, row),
+                        }
+                    }
+                }
+            }
+            for row in rows_out {
                 t.push(row.t);
                 for (c, i) in cols.iter_mut().zip(idx.iter()) {
                     let cell = &row.cells[*i];

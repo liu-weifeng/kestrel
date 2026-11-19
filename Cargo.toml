@@ -3,7 +3,7 @@
 # 设计文档：ferrostack/docs/kestrel-design.md（下文 § 引用均指该文档）。
 # 依赖方向：proto → store → kestreld；proto → client。
 #
-# 状态：框架代码已写，未编译、未测试（见 README.md）。
+# 状态见 README.md。
 [workspace]
 resolver = "2"
 members = ["crates/*", "bins/*"]

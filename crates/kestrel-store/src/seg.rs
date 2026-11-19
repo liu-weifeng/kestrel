@@ -1,0 +1,921 @@
+//! 段存储（设计 §5.1–§5.4）：多个对象共用的、按时间窗口切分的顺序追加文件。
+//!
+//! 每一层是一个目录，时间轴按固定长度切成窗口，一个窗口的数据放在：
+//!
+//! - **日志** `<起点>-<窗口长>.<代号>.log`：所有对象的行按落盘批次顺序追加，一批一个块；
+//!   块的位置记在内存索引里（对象 → 块列表），启动时扫一遍日志重建。
+//! - **段** `<起点>-<窗口长>.seg`：窗口过期一段时间后把日志「封存」一次——按对象排序重写，
+//!   尾部带对象索引。之后读一个对象在这个窗口里的数据是一次二分加一次读。
+//!
+//! 迟到的数据落到已经封存的窗口时会再开一个日志，下次维护时与原来的段合并重写。
+//! 过了保留期的窗口整个删掉。同一时间的行以后写的为准。
+//!
+//! 这里只认「前 4 字节是时间的定长行」，不关心行里是什么。不做 `fsync`：
+//! 由调用方定期对数据目录 `syncfs`，并在同步完成后调 [`SegStore::synced`]。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use crate::crc;
+
+const BLK_MAGIC: u32 = 0x4B4C_424B; // "KBLK"
+const BLK_HDR: usize = 24;
+const SEG_MAGIC: &[u8; 8] = b"KSTLSEG1";
+const ENT: usize = 32;
+const TRAILER: usize = 32;
+/// 日志的写缓冲攒到这么多就先写出去。
+const WBUF_MAX: usize = 1 << 20;
+
+#[derive(Clone, Debug)]
+pub struct TierSpec {
+    /// 目录名。
+    pub name: String,
+    /// 窗口长度（秒）。
+    pub window: u32,
+    /// 保留时长（秒）：窗口结束超过这么久就删。
+    pub span: u64,
+    /// 是否封存。不封存的层只有日志。
+    pub seal: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BlockRef {
+    /// 块在日志里的偏移 / 8（块都按 8 字节对齐）。
+    off8: u32,
+    len: u32,
+}
+
+struct ActiveLog {
+    path: PathBuf,
+    file: File,
+    /// 已经写进文件的长度。
+    disk_len: u64,
+    /// 还没写进文件的尾部。
+    wbuf: Vec<u8>,
+    created: u32,
+    index: HashMap<u64, Vec<BlockRef>>,
+}
+
+#[derive(Default)]
+struct Win {
+    has_seg: bool,
+    logs: Vec<ActiveLog>,
+}
+
+struct Tier {
+    spec: TierSpec,
+    dir: PathBuf,
+    /// 键是 `(窗口起点, 窗口长度)`。窗口长度进键是为了改配置后旧文件仍然找得到。
+    wins: BTreeMap<(u32, u32), Win>,
+}
+
+#[derive(Clone, Copy)]
+struct SegEnt {
+    obj: u64,
+    off: u64,
+    len: u32,
+    row_size: u32,
+    crc: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SegStats {
+    pub blocks: u64,
+    pub bytes_appended: u64,
+    pub seals: u64,
+    pub bytes_sealed: u64,
+    pub windows_expired: u64,
+}
+
+pub struct SegStore {
+    tiers: Vec<Tier>,
+    /// 窗口结束（以及它最新的日志建立）后过这么久才封存，等迟到的数据。
+    seal_delay: u32,
+    next_gen: u64,
+    /// 已被新段取代、等下一次同步完成后删除的日志。
+    superseded: Vec<PathBuf>,
+    stats: SegStats,
+}
+
+fn u32_at(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
+}
+
+fn u64_at(b: &[u8], i: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[i..i + 8]);
+    u64::from_le_bytes(a)
+}
+
+fn pad8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+fn block_crc(hdr_tail: &[u8], rows: &[u8]) -> u32 {
+    !crc::update(crc::update(!0, hdr_tail), rows)
+}
+
+fn seg_path(dir: &Path, key: (u32, u32)) -> PathBuf {
+    dir.join(format!("{}-{}.seg", key.0, key.1))
+}
+
+fn log_path(dir: &Path, key: (u32, u32), gen: u64) -> PathBuf {
+    dir.join(format!("{}-{}.{}.log", key.0, key.1, gen))
+}
+
+/// 攒行、按时间排序、同一时间留后写的。
+struct Rows {
+    arena: Vec<u8>,
+    /// `(时间, 在 arena 里的偏移, 长度)`，按来源先后。
+    items: Vec<(u32, u32, u32)>,
+}
+
+impl Rows {
+    fn new() -> Rows {
+        Rows { arena: Vec::new(), items: Vec::new() }
+    }
+
+    fn add(&mut self, bytes: &[u8], row_size: usize, from: u32, to: u32) {
+        if row_size < 4 {
+            return;
+        }
+        for row in bytes.chunks_exact(row_size) {
+            let ts = u32_at(row, 0);
+            if ts == 0 || ts < from || ts > to {
+                continue;
+            }
+            self.items.push((ts, self.arena.len() as u32, row_size as u32));
+            self.arena.extend_from_slice(row);
+        }
+    }
+
+    /// 返回 `(行长, 按时间升序拼接的行)`。`want` 给了就只要这个长度的行，否则以最后写入的那行为准。
+    fn finish(mut self, want: Option<usize>) -> (usize, Vec<u8>) {
+        let rs = match want {
+            Some(w) => w,
+            None => match self.items.last() {
+                Some(it) => it.2 as usize,
+                None => 0,
+            },
+        };
+        self.items.retain(|it| it.2 as usize == rs);
+        // 稳定排序：同一时间的保持来源先后，后面取最后一个。
+        self.items.sort_by_key(|it| it.0);
+        let mut out = Vec::with_capacity(self.items.len() * rs);
+        for i in 0..self.items.len() {
+            if i + 1 < self.items.len() && self.items[i + 1].0 == self.items[i].0 {
+                continue;
+            }
+            let (_, off, len) = self.items[i];
+            out.extend_from_slice(&self.arena[off as usize..(off + len) as usize]);
+        }
+        (rs, out)
+    }
+}
+
+impl ActiveLog {
+    fn create(path: PathBuf, now: u32) -> io::Result<ActiveLog> {
+        let file = OpenOptions::new().read(true).append(true).create_new(true).open(&path)?;
+        Ok(ActiveLog { path, file, disk_len: 0, wbuf: Vec::new(), created: now, index: HashMap::new() })
+    }
+
+    /// 打开已有日志，顺序扫一遍重建索引；残缺的尾巴截掉。
+    fn load(path: PathBuf, now: u32) -> io::Result<ActiveLog> {
+        let file = OpenOptions::new().read(true).append(true).open(&path)?;
+        let total = file.metadata()?.len();
+        let mut index: HashMap<u64, Vec<BlockRef>> = HashMap::new();
+        let mut r = BufReader::with_capacity(1 << 20, &file);
+        let mut pos = 0u64;
+        let mut hdr = [0u8; BLK_HDR];
+        let mut body = Vec::new();
+        while total - pos >= BLK_HDR as u64 {
+            if r.read_exact(&mut hdr).is_err() || u32_at(&hdr, 0) != BLK_MAGIC {
+                break;
+            }
+            let rows_len = u32_at(&hdr, 4) as usize;
+            let padded = pad8(rows_len);
+            if total - pos - (BLK_HDR as u64) < padded as u64 {
+                break;
+            }
+            body.resize(padded, 0);
+            if r.read_exact(&mut body).is_err() {
+                break;
+            }
+            if block_crc(&hdr[12..24], &body[..rows_len]) != u32_at(&hdr, 8) {
+                break;
+            }
+            let len = BLK_HDR + padded;
+            index.entry(u64_at(&hdr, 16)).or_default().push(BlockRef { off8: (pos / 8) as u32, len: len as u32 });
+            pos += len as u64;
+        }
+        drop(r);
+        if pos < total {
+            file.set_len(pos)?;
+        }
+        Ok(ActiveLog { path, file, disk_len: pos, wbuf: Vec::new(), created: now, index })
+    }
+
+    fn append_block(&mut self, obj: u64, row_size: usize, rows: &[u8]) -> usize {
+        let off = self.disk_len + self.wbuf.len() as u64;
+        let mut tail = [0u8; 12];
+        tail[0..4].copy_from_slice(&(row_size as u32).to_le_bytes());
+        tail[4..12].copy_from_slice(&obj.to_le_bytes());
+        self.wbuf.extend_from_slice(&BLK_MAGIC.to_le_bytes());
+        self.wbuf.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        self.wbuf.extend_from_slice(&block_crc(&tail, rows).to_le_bytes());
+        self.wbuf.extend_from_slice(&tail);
+        self.wbuf.extend_from_slice(rows);
+        let padded = pad8(rows.len());
+        self.wbuf.resize(self.wbuf.len() + padded - rows.len(), 0);
+        let len = BLK_HDR + padded;
+        self.index.entry(obj).or_default().push(BlockRef { off8: (off / 8) as u32, len: len as u32 });
+        if self.wbuf.len() >= WBUF_MAX {
+            // 写不出去就留在缓冲里，下次落盘再试并报错。
+            let _ = self.write_out();
+        }
+        len
+    }
+
+    fn write_out(&mut self) -> io::Result<()> {
+        if self.wbuf.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.file.write_all(&self.wbuf) {
+            // 可能写了一半：截回去，缓冲保留，索引里的偏移才不会错位。
+            let _ = self.file.set_len(self.disk_len);
+            return Err(e);
+        }
+        self.disk_len += self.wbuf.len() as u64;
+        self.wbuf.clear();
+        Ok(())
+    }
+
+    /// 读一个块，返回 `(行长, 行)`。块可能还在写缓冲里。
+    fn read_block(&self, r: BlockRef, obj: u64) -> io::Result<Option<(usize, Vec<u8>)>> {
+        let off = r.off8 as u64 * 8;
+        let mut buf = vec![0u8; r.len as usize];
+        if off >= self.disk_len {
+            let p = (off - self.disk_len) as usize;
+            if p + buf.len() > self.wbuf.len() {
+                return Ok(None);
+            }
+            buf.copy_from_slice(&self.wbuf[p..p + r.len as usize]);
+        } else {
+            self.file.read_exact_at(&mut buf, off)?;
+        }
+        if buf.len() < BLK_HDR || u32_at(&buf, 0) != BLK_MAGIC || u64_at(&buf, 16) != obj {
+            return Ok(None);
+        }
+        let rows_len = u32_at(&buf, 4) as usize;
+        if BLK_HDR + rows_len > buf.len() {
+            return Ok(None);
+        }
+        if block_crc(&buf[12..24], &buf[BLK_HDR..BLK_HDR + rows_len]) != u32_at(&buf, 8) {
+            return Ok(None);
+        }
+        let row_size = u32_at(&buf, 12) as usize;
+        buf.truncate(BLK_HDR + rows_len);
+        buf.drain(..BLK_HDR);
+        Ok(Some((row_size, buf)))
+    }
+}
+
+/// 段文件尾部：返回 `(索引起点, 条目数)`。文件不完整返回 `None`。
+fn seg_trailer(f: &File) -> io::Result<Option<(u64, u64)>> {
+    let total = f.metadata()?.len();
+    if total < TRAILER as u64 {
+        return Ok(None);
+    }
+    let mut t = [0u8; TRAILER];
+    f.read_exact_at(&mut t, total - TRAILER as u64)?;
+    if &t[0..8] != SEG_MAGIC {
+        return Ok(None);
+    }
+    let index_off = u64_at(&t, 8);
+    let count = u64_at(&t, 16);
+    if index_off.checked_add(count.saturating_mul(ENT as u64)) != Some(total - TRAILER as u64) {
+        return Ok(None);
+    }
+    Ok(Some((index_off, count)))
+}
+
+fn seg_ent(b: &[u8]) -> SegEnt {
+    SegEnt { obj: u64_at(b, 0), off: u64_at(b, 8), len: u32_at(b, 16), row_size: u32_at(b, 20), crc: u32_at(b, 24) }
+}
+
+/// 在段的索引里二分找一个对象。
+fn seg_find(f: &File, obj: u64) -> io::Result<Option<SegEnt>> {
+    let (index_off, count) = match seg_trailer(f)? {
+        Some(x) => x,
+        None => return Ok(None),
+    };
+    let (mut lo, mut hi) = (0u64, count);
+    let mut b = [0u8; ENT];
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        f.read_exact_at(&mut b, index_off + mid * ENT as u64)?;
+        let e = seg_ent(&b);
+        if e.obj == obj {
+            return Ok(Some(e));
+        }
+        if e.obj < obj {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(None)
+}
+
+/// 整个索引（封存合并时用）。校验不过返回空。
+fn seg_index(f: &File) -> io::Result<Vec<SegEnt>> {
+    let (index_off, count) = match seg_trailer(f)? {
+        Some(x) => x,
+        None => return Ok(Vec::new()),
+    };
+    let total = f.metadata()?.len();
+    let mut t = [0u8; TRAILER];
+    f.read_exact_at(&mut t, total - TRAILER as u64)?;
+    let mut buf = vec![0u8; (count as usize) * ENT];
+    f.read_exact_at(&mut buf, index_off)?;
+    if crc::crc32(&buf) != u32_at(&t, 24) {
+        return Ok(Vec::new());
+    }
+    Ok(buf.chunks_exact(ENT).map(seg_ent).collect())
+}
+
+/// 一个对象在段里的那一串行。校验不过返回 `None`。
+fn seg_run(f: &File, e: &SegEnt) -> io::Result<Option<Vec<u8>>> {
+    let mut buf = vec![0u8; e.len as usize];
+    f.read_exact_at(&mut buf, e.off)?;
+    if crc::crc32(&buf) != e.crc {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+/// 把一个窗口里某个对象的行（段 + 各日志，按写入先后）加进 `rows`。
+fn collect_win(dir: &Path, key: (u32, u32), win: &Win, obj: u64, from: u32, to: u32, rows: &mut Rows) -> io::Result<()> {
+    if win.has_seg {
+        match File::open(seg_path(dir, key)) {
+            Ok(f) => {
+                if let Some(e) = seg_find(&f, obj)? {
+                    if let Some(run) = seg_run(&f, &e)? {
+                        rows.add(&run, e.row_size as usize, from, to);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for log in &win.logs {
+        if let Some(refs) = log.index.get(&obj) {
+            for r in refs {
+                if let Some((rs, b)) = log.read_block(*r, obj)? {
+                    rows.add(&b, rs, from, to);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl SegStore {
+    /// 打开（或新建）`dir` 下的各层。已有的日志会被扫描以重建索引。
+    pub fn open(dir: &Path, specs: Vec<TierSpec>, seal_delay: u32, now: u32) -> io::Result<SegStore> {
+        let mut tiers = Vec::with_capacity(specs.len());
+        let mut next_gen = 1u64;
+        for spec in specs {
+            if spec.window == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "segment window must be positive"));
+            }
+            let tdir = dir.join(&spec.name);
+            fs::create_dir_all(&tdir)?;
+            let mut wins: BTreeMap<(u32, u32), Win> = BTreeMap::new();
+            let mut logs: Vec<((u32, u32), u64, PathBuf)> = Vec::new();
+            for entry in fs::read_dir(&tdir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = match name.to_str() {
+                    Some(n) => n.to_string(),
+                    None => continue,
+                };
+                if name.ends_with(".tmp") {
+                    // 封存到一半崩了，留下的半成品。
+                    let _ = fs::remove_file(entry.path());
+                    continue;
+                }
+                let mut parts = name.split('.');
+                let stem = parts.next().unwrap_or("");
+                let rest: Vec<&str> = parts.collect();
+                let key = match stem.split_once('-') {
+                    Some((a, b)) => match (a.parse::<u32>(), b.parse::<u32>()) {
+                        (Ok(s), Ok(w)) if w > 0 => (s, w),
+                        _ => continue,
+                    },
+                    None => continue,
+                };
+                match rest.as_slice() {
+                    ["seg"] => wins.entry(key).or_default().has_seg = true,
+                    [gen, "log"] => {
+                        if let Ok(g) = gen.parse::<u64>() {
+                            logs.push((key, g, entry.path()));
+                            if g >= next_gen {
+                                next_gen = g + 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            logs.sort_by_key(|l| (l.0, l.1));
+            for (key, _, path) in logs {
+                let log = ActiveLog::load(path, now)?;
+                wins.entry(key).or_default().logs.push(log);
+            }
+            tiers.push(Tier { spec, dir: tdir, wins });
+        }
+        Ok(SegStore { tiers, seal_delay, next_gen, superseded: Vec::new(), stats: SegStats::default() })
+    }
+
+    pub fn stats(&self) -> &SegStats {
+        &self.stats
+    }
+
+    pub fn spec(&self, tier: usize) -> &TierSpec {
+        &self.tiers[tier].spec
+    }
+
+    /// 按目录名找层号。
+    pub fn tier_named(&self, name: &str) -> Option<usize> {
+        self.tiers.iter().position(|t| t.spec.name == name)
+    }
+
+    /// 追加一个对象的若干行（定长，按时间升序拼接）。跨窗口的会分到各自窗口的日志里。
+    /// 只进写缓冲；写文件在 [`SegStore::flush_writes`]（缓冲大了也会先写一部分）。
+    pub fn append(&mut self, tier: usize, obj: u64, row_size: usize, rows: &[u8], now: u32) -> io::Result<()> {
+        if row_size < 4 || rows.len() % row_size != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad row size"));
+        }
+        let t = &mut self.tiers[tier];
+        let window = t.spec.window;
+        let n = rows.len() / row_size;
+        let mut i = 0;
+        while i < n {
+            let ts = u32_at(rows, i * row_size);
+            let start = ts - ts % window;
+            let mut j = i + 1;
+            while j < n {
+                let tj = u32_at(rows, j * row_size);
+                if tj - tj % window != start {
+                    break;
+                }
+                j += 1;
+            }
+            let key = (start, window);
+            let win = t.wins.entry(key).or_default();
+            if win.logs.is_empty() {
+                let gen = self.next_gen;
+                self.next_gen += 1;
+                win.logs.push(ActiveLog::create(log_path(&t.dir, key, gen), now)?);
+            }
+            let last = win.logs.len() - 1;
+            let len = win.logs[last].append_block(obj, row_size, &rows[i * row_size..j * row_size]);
+            self.stats.blocks += 1;
+            self.stats.bytes_appended += len as u64;
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// 把所有日志的写缓冲写进文件（不同步）。按层的顺序写，层内按窗口顺序。
+    pub fn flush_writes(&mut self) -> io::Result<()> {
+        let mut first: Option<io::Error> = None;
+        for t in &mut self.tiers {
+            for win in t.wins.values_mut() {
+                for log in &mut win.logs {
+                    if let Err(e) = log.write_out() {
+                        if first.is_none() {
+                            first = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// 一个对象在 `[from, to]` 的行：返回 `(行长, 按时间升序拼接的行)`，同一时间留后写的。
+    /// `row_size` 给了就只要这个长度的行。
+    pub fn read(&self, tier: usize, obj: u64, row_size: Option<usize>, from: u32, to: u32) -> io::Result<(usize, Vec<u8>)> {
+        let t = &self.tiers[tier];
+        let mut rows = Rows::new();
+        if to >= from {
+            for (key, win) in t.wins.range(..=(to, u32::MAX)) {
+                if key.0 as u64 + key.1 as u64 <= from as u64 {
+                    continue;
+                }
+                collect_win(&t.dir, *key, win, obj, from, to, &mut rows)?;
+            }
+        }
+        Ok(rows.finish(row_size))
+    }
+
+    /// 一个对象在这一层里不晚于 `upto` 的最新一行。从最新的窗口往回找。
+    pub fn last_row(&self, tier: usize, obj: u64, upto: u32) -> io::Result<Option<Vec<u8>>> {
+        let t = &self.tiers[tier];
+        let mut best: Option<Vec<u8>> = None;
+        let mut best_start = 0u32;
+        for (key, win) in t.wins.range(..=(upto, u32::MAX)).rev() {
+            // 窗口长度不一（改过配置）时窗口可能交叠，所以找到以后还要看完与它交叠的更早窗口。
+            if best.is_some() && key.0 as u64 + key.1 as u64 <= best_start as u64 {
+                break;
+            }
+            let mut rows = Rows::new();
+            collect_win(&t.dir, *key, win, obj, 0, upto, &mut rows)?;
+            let (rs, bytes) = rows.finish(None);
+            if rs == 0 || bytes.is_empty() {
+                continue;
+            }
+            let last = &bytes[bytes.len() - rs..];
+            let better = match &best {
+                Some(b) => u32_at(last, 0) > u32_at(b, 0),
+                None => true,
+            };
+            if better {
+                best = Some(last.to_vec());
+                best_start = key.0;
+            }
+        }
+        Ok(best)
+    }
+
+    /// 维护：删过期的窗口，封存到期的窗口（每层每次最多封一个）。返回做了几件事。
+    pub fn maintain(&mut self, now: u32) -> io::Result<usize> {
+        let mut done = 0;
+        for ti in 0..self.tiers.len() {
+            let expired: Vec<(u32, u32)> = {
+                let t = &self.tiers[ti];
+                t.wins
+                    .keys()
+                    .filter(|k| k.0 as u64 + k.1 as u64 + t.spec.span < now as u64)
+                    .copied()
+                    .collect()
+            };
+            for key in expired {
+                let t = &mut self.tiers[ti];
+                if let Some(win) = t.wins.remove(&key) {
+                    if win.has_seg {
+                        let _ = fs::remove_file(seg_path(&t.dir, key));
+                    }
+                    for log in win.logs {
+                        let _ = fs::remove_file(&log.path);
+                    }
+                    self.stats.windows_expired += 1;
+                    done += 1;
+                }
+            }
+            if !self.tiers[ti].spec.seal {
+                continue;
+            }
+            let due = {
+                let t = &self.tiers[ti];
+                let delay = self.seal_delay as u64;
+                t.wins
+                    .iter()
+                    .find(|(k, w)| {
+                        !w.logs.is_empty()
+                            && k.0 as u64 + k.1 as u64 + delay <= now as u64
+                            && w.logs.iter().all(|l| l.created as u64 + delay <= now as u64)
+                    })
+                    .map(|(k, _)| *k)
+            };
+            if let Some(key) = due {
+                self.seal(ti, key)?;
+                done += 1;
+            }
+        }
+        Ok(done)
+    }
+
+    /// 封存一个窗口：把已有的段和所有日志按对象合并、排序，写成新段。
+    /// 旧日志先留着，等下一次同步完成（[`SegStore::synced`]）再删，
+    /// 这样新段还没落盘时崩溃也不丢数据（启动时段与日志会再合并一次，结果相同）。
+    fn seal(&mut self, ti: usize, key: (u32, u32)) -> io::Result<()> {
+        let t = &mut self.tiers[ti];
+        let win = match t.wins.get_mut(&key) {
+            Some(w) => w,
+            None => return Ok(()),
+        };
+        for log in &mut win.logs {
+            log.write_out()?;
+        }
+        let path = seg_path(&t.dir, key);
+        let old = if win.has_seg {
+            match File::open(&path) {
+                Ok(f) => Some(f),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let old_index = match &old {
+            Some(f) => seg_index(f)?,
+            None => Vec::new(),
+        };
+        let mut objs: BTreeSet<u64> = old_index.iter().map(|e| e.obj).collect();
+        for log in &win.logs {
+            objs.extend(log.index.keys().copied());
+        }
+
+        let tmp = path.with_extension("seg.tmp");
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+        let mut off = 0u64;
+        let mut index: Vec<u8> = Vec::with_capacity(objs.len() * ENT);
+        let mut count = 0u64;
+        let mut oi = 0usize;
+        for obj in objs {
+            let mut rows = Rows::new();
+            while oi < old_index.len() && old_index[oi].obj < obj {
+                oi += 1;
+            }
+            if oi < old_index.len() && old_index[oi].obj == obj {
+                if let Some(f) = &old {
+                    if let Some(run) = seg_run(f, &old_index[oi])? {
+                        rows.add(&run, old_index[oi].row_size as usize, 0, u32::MAX);
+                    }
+                }
+            }
+            for log in &win.logs {
+                if let Some(refs) = log.index.get(&obj) {
+                    for r in refs {
+                        if let Some((rs, b)) = log.read_block(*r, obj)? {
+                            rows.add(&b, rs, 0, u32::MAX);
+                        }
+                    }
+                }
+            }
+            let (rs, bytes) = rows.finish(None);
+            if rs == 0 || bytes.is_empty() {
+                continue;
+            }
+            w.write_all(&bytes)?;
+            index.extend_from_slice(&obj.to_le_bytes());
+            index.extend_from_slice(&off.to_le_bytes());
+            index.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            index.extend_from_slice(&(rs as u32).to_le_bytes());
+            index.extend_from_slice(&crc::crc32(&bytes).to_le_bytes());
+            index.extend_from_slice(&[0u8; 4]);
+            off += bytes.len() as u64;
+            count += 1;
+        }
+        w.write_all(&index)?;
+        let mut trailer = [0u8; TRAILER];
+        trailer[0..8].copy_from_slice(SEG_MAGIC);
+        trailer[8..16].copy_from_slice(&off.to_le_bytes());
+        trailer[16..24].copy_from_slice(&count.to_le_bytes());
+        trailer[24..28].copy_from_slice(&crc::crc32(&index).to_le_bytes());
+        w.write_all(&trailer)?;
+        w.flush()?;
+        drop(w);
+        drop(old);
+        fs::rename(&tmp, &path)?;
+        win.has_seg = true;
+        for log in win.logs.drain(..) {
+            self.superseded.push(log.path);
+        }
+        self.stats.seals += 1;
+        self.stats.bytes_sealed += off + index.len() as u64 + TRAILER as u64;
+        Ok(())
+    }
+
+    /// 取出「已被新段取代、可以在下一次同步完成后删掉」的日志清单。
+    /// 调用方在发起同步**之前**取走，同步成功后交给 [`SegStore::remove_superseded`]。
+    pub fn take_superseded(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.superseded)
+    }
+
+    /// 同步没成功：把清单放回去，下次再说。
+    pub fn restore_superseded(&mut self, mut paths: Vec<PathBuf>) {
+        self.superseded.append(&mut paths);
+    }
+
+    pub fn remove_superseded(paths: &[PathBuf]) {
+        for p in paths {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    /// 现有窗口数（各层合计）与其中有日志的窗口数。
+    pub fn window_counts(&self) -> (usize, usize) {
+        let mut all = 0;
+        let mut active = 0;
+        for t in &self.tiers {
+            all += t.wins.len();
+            active += t.wins.values().filter(|w| !w.logs.is_empty()).count();
+        }
+        (all, active)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::tmpdir;
+
+    const T0: u32 = 1_700_000_100; // 100 的倍数
+    const RS: usize = 16;
+
+    fn specs() -> Vec<TierSpec> {
+        vec![
+            TierSpec { name: "raw".into(), window: 100, span: 1000, seal: true },
+            TierSpec { name: "open".into(), window: 100, span: 200, seal: false },
+        ]
+    }
+
+    /// 一行：时间 + 一个标记值。
+    fn row(ts: u32, v: u64) -> Vec<u8> {
+        let mut r = Vec::new();
+        r.extend_from_slice(&ts.to_le_bytes());
+        r.extend_from_slice(&[0u8; 4]);
+        r.extend_from_slice(&v.to_le_bytes());
+        r
+    }
+
+    fn rows(items: &[(u32, u64)]) -> Vec<u8> {
+        items.iter().flat_map(|(t, v)| row(*t, *v)).collect()
+    }
+
+    fn decode(bytes: &[u8]) -> Vec<(u32, u64)> {
+        bytes.chunks_exact(RS).map(|r| (u32_at(r, 0), u64_at(r, 8))).collect()
+    }
+
+    fn read(s: &SegStore, obj: u64, from: u32, to: u32) -> Vec<(u32, u64)> {
+        decode(&s.read(0, obj, Some(RS), from, to).unwrap().1)
+    }
+
+    #[test]
+    fn append_read_across_windows_and_objects() {
+        let dir = tmpdir("seg-basic");
+        let mut s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+        // 跨两个窗口的一批
+        s.append(0, 7, RS, &rows(&[(T0 + 80, 1), (T0 + 90, 2), (T0 + 100, 3), (T0 + 110, 4)]), T0).unwrap();
+        s.append(0, 9, RS, &rows(&[(T0 + 90, 100)]), T0).unwrap();
+        s.append(0, 7, RS, &rows(&[(T0 + 120, 5)]), T0).unwrap();
+        // 还在写缓冲里也读得到
+        assert_eq!(read(&s, 7, 0, u32::MAX), vec![(T0 + 80, 1), (T0 + 90, 2), (T0 + 100, 3), (T0 + 110, 4), (T0 + 120, 5)]);
+        assert_eq!(read(&s, 7, T0 + 90, T0 + 110), vec![(T0 + 90, 2), (T0 + 100, 3), (T0 + 110, 4)]);
+        assert_eq!(read(&s, 9, 0, u32::MAX), vec![(T0 + 90, 100)]);
+        assert!(read(&s, 8, 0, u32::MAX).is_empty());
+        s.flush_writes().unwrap();
+        assert_eq!(read(&s, 7, T0 + 100, T0 + 100), vec![(T0 + 100, 3)]);
+        assert_eq!(decode(&s.last_row(0, 7, u32::MAX).unwrap().unwrap()), vec![(T0 + 120, 5)]);
+        assert_eq!(decode(&s.last_row(0, 7, T0 + 95).unwrap().unwrap()), vec![(T0 + 90, 2)]);
+        assert!(s.last_row(0, 8, u32::MAX).unwrap().is_none());
+        assert_eq!(s.window_counts(), (2, 2));
+    }
+
+    #[test]
+    fn later_write_wins_for_the_same_time() {
+        let dir = tmpdir("seg-dedup");
+        let mut s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+        s.append(0, 1, RS, &rows(&[(T0, 1), (T0 + 10, 2)]), T0).unwrap();
+        s.append(0, 1, RS, &rows(&[(T0 + 10, 22)]), T0).unwrap();
+        assert_eq!(read(&s, 1, 0, u32::MAX), vec![(T0, 1), (T0 + 10, 22)]);
+    }
+
+    #[test]
+    fn reopen_rebuilds_index_and_drops_torn_tail() {
+        let dir = tmpdir("seg-reopen");
+        {
+            let mut s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+            s.append(0, 1, RS, &rows(&[(T0, 1)]), T0).unwrap();
+            s.append(0, 2, RS, &rows(&[(T0 + 10, 2)]), T0).unwrap();
+            s.flush_writes().unwrap();
+            // 这一块只在写缓冲里，随进程丢掉
+            s.append(0, 1, RS, &rows(&[(T0 + 20, 3)]), T0).unwrap();
+        }
+        // 再在文件尾巴上加半个块
+        let logp = std::fs::read_dir(dir.join("raw")).unwrap().next().unwrap().unwrap().path();
+        let mut f = OpenOptions::new().append(true).open(&logp).unwrap();
+        f.write_all(&BLK_MAGIC.to_le_bytes()).unwrap();
+        f.write_all(&[1, 2, 3]).unwrap();
+        drop(f);
+        let good = 2 * (BLK_HDR + RS) as u64;
+        assert_eq!(std::fs::metadata(&logp).unwrap().len(), good + 7);
+
+        let mut s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+        assert_eq!(std::fs::metadata(&logp).unwrap().len(), good);
+        assert_eq!(read(&s, 1, 0, u32::MAX), vec![(T0, 1)]);
+        assert_eq!(read(&s, 2, 0, u32::MAX), vec![(T0 + 10, 2)]);
+        // 接着往同一个日志追加
+        s.append(0, 1, RS, &rows(&[(T0 + 20, 3)]), T0).unwrap();
+        s.flush_writes().unwrap();
+        drop(s);
+        let s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+        assert_eq!(read(&s, 1, 0, u32::MAX), vec![(T0, 1), (T0 + 20, 3)]);
+    }
+
+    #[test]
+    fn seal_then_late_data_then_reseal() {
+        let dir = tmpdir("seg-seal");
+        let mut s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+        for obj in [5u64, 3, 9] {
+            s.append(0, obj, RS, &rows(&[(T0 + 10, obj), (T0 + 20, obj * 10)]), T0).unwrap();
+            s.append(0, obj, RS, &rows(&[(T0 + 30, obj * 100)]), T0).unwrap();
+        }
+        // 窗口结束后还没过等待期：不封
+        assert_eq!(s.maintain(T0 + 120).unwrap(), 0);
+        assert_eq!(s.maintain(T0 + 130).unwrap(), 1);
+        assert_eq!(s.stats().seals, 1);
+        assert_eq!(s.window_counts(), (1, 0));
+        let seg = dir.join("raw").join(format!("{}-100.seg", T0));
+        assert!(seg.exists());
+        assert_eq!(read(&s, 3, 0, u32::MAX), vec![(T0 + 10, 3), (T0 + 20, 30), (T0 + 30, 300)]);
+        assert_eq!(read(&s, 9, T0 + 20, T0 + 20), vec![(T0 + 20, 90)]);
+        assert!(read(&s, 4, 0, u32::MAX).is_empty());
+        assert_eq!(decode(&s.last_row(0, 5, u32::MAX).unwrap().unwrap()), vec![(T0 + 30, 500)]);
+
+        // 旧日志要等同步完成才删
+        let old = s.take_superseded();
+        assert_eq!(old.len(), 1);
+        assert!(old[0].exists());
+        SegStore::remove_superseded(&old);
+        assert!(!old[0].exists());
+
+        // 迟到的数据：落进新日志，读的时候与段合并；同一时间以后写的为准
+        s.append(0, 3, RS, &rows(&[(T0 + 20, 31), (T0 + 40, 3000)]), T0 + 140).unwrap();
+        s.append(0, 4, RS, &rows(&[(T0 + 50, 4)]), T0 + 140).unwrap();
+        assert_eq!(read(&s, 3, 0, u32::MAX), vec![(T0 + 10, 3), (T0 + 20, 31), (T0 + 30, 300), (T0 + 40, 3000)]);
+        // 新日志也要等够时间才并进段
+        assert_eq!(s.maintain(T0 + 150).unwrap(), 0);
+        assert_eq!(s.maintain(T0 + 170).unwrap(), 1);
+        assert_eq!(read(&s, 3, 0, u32::MAX), vec![(T0 + 10, 3), (T0 + 20, 31), (T0 + 30, 300), (T0 + 40, 3000)]);
+        assert_eq!(read(&s, 4, 0, u32::MAX), vec![(T0 + 50, 4)]);
+        assert_eq!(read(&s, 5, 0, u32::MAX).len(), 3);
+        SegStore::remove_superseded(&s.take_superseded());
+        drop(s);
+
+        // 重开：只有段
+        let s = SegStore::open(&dir, specs(), 30, T0 + 200).unwrap();
+        assert_eq!(s.window_counts(), (1, 0));
+        assert_eq!(read(&s, 3, 0, u32::MAX).len(), 4);
+        assert_eq!(read(&s, 9, 0, u32::MAX).len(), 3);
+    }
+
+    #[test]
+    fn crash_after_seal_before_sync_loses_nothing() {
+        let dir = tmpdir("seg-crash");
+        let mut s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+        s.append(0, 1, RS, &rows(&[(T0 + 10, 1), (T0 + 20, 2)]), T0).unwrap();
+        s.append(0, 2, RS, &rows(&[(T0 + 10, 7)]), T0).unwrap();
+        assert_eq!(s.maintain(T0 + 130).unwrap(), 1);
+        // 「崩溃」：旧日志还没删，新段的内容其实没落盘——这里把段的数据区弄坏来模拟。
+        drop(s);
+        let seg = dir.join("raw").join(format!("{}-100.seg", T0));
+        let f = OpenOptions::new().write(true).open(&seg).unwrap();
+        f.write_all_at(&[0xff; 8], 4).unwrap();
+        drop(f);
+        let mut s = SegStore::open(&dir, specs(), 30, T0 + 200).unwrap();
+        // 段里对象 1 的那一串校验不过，但日志还在
+        assert_eq!(read(&s, 1, 0, u32::MAX), vec![(T0 + 10, 1), (T0 + 20, 2)]);
+        assert_eq!(read(&s, 2, 0, u32::MAX), vec![(T0 + 10, 7)]);
+        // 再封一次，得到完好的段
+        assert_eq!(s.maintain(T0 + 300).unwrap(), 1);
+        SegStore::remove_superseded(&s.take_superseded());
+        assert_eq!(read(&s, 1, 0, u32::MAX), vec![(T0 + 10, 1), (T0 + 20, 2)]);
+        assert_eq!(read(&s, 2, 0, u32::MAX), vec![(T0 + 10, 7)]);
+    }
+
+    #[test]
+    fn expired_windows_are_deleted_and_unsealed_tier_stays_as_log() {
+        let dir = tmpdir("seg-expire");
+        let mut s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+        s.append(0, 1, RS, &rows(&[(T0 + 10, 1)]), T0).unwrap();
+        s.append(1, 1, RS, &rows(&[(T0 + 10, 1)]), T0).unwrap();
+        s.append(1, 1, RS, &rows(&[(T0 + 20, 2)]), T0).unwrap();
+        s.maintain(T0 + 200).unwrap();
+        // 不封存的层：还是日志，取最新一行
+        assert_eq!(s.stats().seals, 1);
+        assert_eq!(decode(&s.last_row(1, 1, u32::MAX).unwrap().unwrap()), vec![(T0 + 20, 2)]);
+        // open 层保留 200 秒：窗口结束于 T0+100，T0+301 时过期
+        s.maintain(T0 + 301).unwrap();
+        assert!(s.last_row(1, 1, u32::MAX).unwrap().is_none());
+        assert_eq!(read(&s, 1, 0, u32::MAX).len(), 1);
+        // raw 层保留 1000 秒
+        s.maintain(T0 + 1101).unwrap();
+        assert!(read(&s, 1, 0, u32::MAX).is_empty());
+        assert_eq!(s.window_counts(), (0, 0));
+        assert_eq!(std::fs::read_dir(dir.join("raw")).unwrap().filter(|e| {
+            !e.as_ref().unwrap().file_name().to_str().unwrap().ends_with(".log")
+        }).count(), 0);
+    }
+}

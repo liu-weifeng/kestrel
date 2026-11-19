@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-store"
-description = "kestrel 存储引擎：分层环形文件、写入时聚合、突发片段、事件日志、注册表（设计 §4–§7）"
+description = "kestrel 存储引擎：共享的顺序追加段文件、写入时聚合、突发片段、事件日志、注册表（设计 §4–§7）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

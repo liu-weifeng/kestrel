@@ -39,7 +39,7 @@ pub const USAGE: &str = "\
 
 键（括号里是默认值）：
   data(/var/lib/kestrel) listen(0.0.0.0:7410) http(0.0.0.0:7411) token() idle_timeout(300) max_conns(8192)
-  raw_span(7200) tiers(60:1440,300:2016,3600:2160,86400:730)
+  raw_span(7200) tiers(60:1440,300:2016,3600:2160,86400:730) seg_rows(32)
   flush_interval(120) partial_every(10) max_skew(120) min_ttl(30) startup_grace(120)
   retire_after(86400) purge_after(2592000) events_keep_days(90)
   burst(on) burst_k(8) burst_window(60) burst_rel_floor(0.02) burst_quiet(6) burst_pre(12) burst_max_len(360)
@@ -79,6 +79,7 @@ impl Config {
             "idle_timeout" => self.idle_timeout = num(key, v)?,
             "max_conns" => self.max_conns = num(key, v)?,
             "raw_span" => s.raw_span = num(key, v)?,
+            "seg_rows" => s.seg_rows = num(key, v)?,
             "tiers" => s.tiers = parse_tiers(v)?,
             "flush_interval" => s.flush_interval = num(key, v)?,
             "partial_every" => s.partial_every = num(key, v)?,

@@ -6,12 +6,14 @@
 
 设计文档：[`../docs/kestrel-design.md`](../docs/kestrel-design.md)（代码注释里的 `§x.y` 指向它）。
 
-**状态：2026-11-19 在 10.8.1.195（Rust 1.93）上编译通过，50 个单测 / 集成测试和端到端脚本 `tests/e2e.sh`（20 项）全过。**
+**状态：2026-11-19 在 10.8.1.195（Rust 1.93）上编译通过，52 个单测 / 集成测试和端到端脚本 `tests/e2e.sh`（21 项）全过。**
 1 万对象 × 16 字段 × 10 秒的规模测试（`tests/scale.sh`，机械盘，45 分钟）也跑过：RSS 126 MB、CPU 0.6% 单核、
 落盘 0.38 MB/s（约为新数据的 2 倍，全部顺序写）、`syncfs` 一次 0.3–0.7 秒（有一次 2.0 秒）、
 封存在后台线程里做（一次约 0.7 秒），主循环在维护上最长停顿 3 ms、`kill -9` 后 9 秒恢复，详见设计文档 §12.1。
 长范围查询（`tests/longrange.sh`，机械盘，1000 对象，模拟时钟灌数据）：1 分钟层查 1 天、5 分钟层查 7 天、1 小时层查 90 天，
 页缓存命中时 2–3 ms，完全没命中时平均 0.3–0.5 秒、最慢 0.9 秒，详见 §12.2。
+读文件的查询在查询线程里做，不挡收数（`tests/coldquery.sh`，2000 对象边收数边发 200 个冷查询）：最慢的查询 455 ms，
+主线程在单个查询请求上最多被占 30 ms，详见 §12.3。
 没测过的：SSD / NVMe 上的规模表现；Python、C 两个 SDK 只过了语法 / 编译，没有对着服务端跑过。
 
 ## 布局
@@ -21,7 +23,7 @@
 | `crates/kestrel-proto` | 推送协议：帧编解码、指标集类型。无依赖 |
 | `crates/kestrel-store` | 存储引擎：分层文件、聚合单元、突发检测与片段、事件日志、注册表、`Store`。只用标准库 |
 | `crates/kestrel-client` | Rust SDK；`examples/hostpush.rs` 推本机 CPU / 内存 / 负载，可带模拟对象压规模 |
-| `bins/kestreld` | 服务端：epoll 主线程 + `syncfs` 线程 + 封存线程。依赖只有 libc |
+| `bins/kestreld` | 服务端：epoll 主线程 + `syncfs` 线程 + 封存线程 + 查询线程（默认 2 个）。依赖只有 libc |
 | `sdk/python/kestrel.py` | Python SDK，单文件，只用标准库 |
 | `sdk/c/kestrel.{h,c}` | C SDK，无线程，调用方定期调 `kst_poll()` |
 | `etc/` | 配置示例与 systemd 单元 |
@@ -35,6 +37,7 @@ cc -std=c11 -Wall -Wextra -c sdk/c/kestrel.c -o /tmp/kestrel.o
 tests/e2e.sh /data/kestrel-e2e  # 约 2.5 分钟：查询接口、kill -9 重启恢复、突发片段、失联、正常退出
 tests/scale.sh /data/kestrel-scale 10000 16 10 2700  # 约 50 分钟：规模；会持续写盘
 tests/longrange.sh /data/kestrel-lr  # 长范围查询的冷 / 热耗时；会丢页缓存，跑完删自己的数据
+tests/coldquery.sh /data/kestrel-cold  # 约 6 分钟：边收数边发冷查询，看主循环被占多久；会丢页缓存
 ```
 
 手工试：
@@ -70,7 +73,6 @@ curl -s 'http://127.0.0.1:7411/api/v1/events?from=-600'
 
 - 告警、跨对象聚合查询、直方图类型、传输加密、节点内中继（设计 §11）。
 - 指标集演进：现在是变了就退役重建。
-- 查询在主线程里读文件：机械盘上页缓存没命中的长范围查询一次 0.3–1 秒，期间收数被挡住（靠 TCP 缓冲）。
 - 没有从旧的每对象环形文件布局（v1.1 及以前）迁移数据的工具。
 - 查询接口没有鉴权；接入只有可选的预共享口令。
 - `kestreld` 不会自己监控自己（只有 `/api/v1/stats`）。

@@ -8,6 +8,7 @@
 //! - [`engine`]：把以上串起来的 [`Store`]。
 //!
 //! 只用标准库，不开线程，不取系统时间（时间由调用方传入），便于单测。
+//! 封存和查询里读写文件的那一半做成了可以交给别的线程执行的任务，线程由调用方开。
 
 pub mod burst;
 pub mod cell;
@@ -21,7 +22,7 @@ pub mod seg;
 
 pub use burst::Segment;
 pub use detect::DetectCfg;
-pub use engine::{pick_tier, Col, PushError, Series, Stats, Store, StoreCfg, StoreError};
+pub use engine::{pick_tier, BurstQuery, Col, EventsQuery, PushError, Series, SeriesQuery, Stats, Store, StoreCfg, StoreError};
 pub use events::Event;
 pub use registry::{class_of, ObjMeta, ObjState};
 pub use rows::TierCfg;

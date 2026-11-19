@@ -17,6 +17,8 @@ pub struct Config {
     /// 接入连接多久没有任何收发就断开（秒），0 = 不断。
     pub idle_timeout: u32,
     pub max_conns: usize,
+    /// 读文件的查询（series / bursts / events）由几个线程执行。
+    pub query_threads: usize,
     pub store: StoreCfg,
 }
 
@@ -29,6 +31,7 @@ impl Default for Config {
             token: String::new(),
             idle_timeout: 300,
             max_conns: 8192,
+            query_threads: 2,
             store: StoreCfg::default(),
         }
     }
@@ -39,6 +42,7 @@ pub const USAGE: &str = "\
 
 键（括号里是默认值）：
   data(/var/lib/kestrel) listen(0.0.0.0:7410) http(0.0.0.0:7411) token() idle_timeout(300) max_conns(8192)
+  query_threads(2)
   raw_span(7200) tiers(60:1440,300:2016,3600:2160,86400:730) seg_rows(32)
   flush_interval(120) partial_every(10) max_skew(120) min_ttl(30) startup_grace(120)
   retire_after(86400) purge_after(2592000) events_keep_days(90)
@@ -78,6 +82,12 @@ impl Config {
             "token" => self.token = v.to_string(),
             "idle_timeout" => self.idle_timeout = num(key, v)?,
             "max_conns" => self.max_conns = num(key, v)?,
+            "query_threads" => {
+                self.query_threads = num(key, v)?;
+                if self.query_threads == 0 || self.query_threads > 64 {
+                    return Err("query_threads must be 1..64".to_string());
+                }
+            }
             "raw_span" => s.raw_span = num(key, v)?,
             "seg_rows" => s.seg_rows = num(key, v)?,
             "tiers" => s.tiers = parse_tiers(v)?,

@@ -97,6 +97,8 @@ check "重启后：重启前的突发片段还在" "$API/bursts?key=sim/36&data=
 check "重启后：累计量只在重启处缺一个点" "$API/series?key=sim/7&from=-80&to=-2&tier=0&fields=ticks" \
     "sum(1 for v in j['fields'][0]['v'] if v is None) <= 1 and all(v == 100 for v in j['fields'][0]['v'] if v is not None)"
 
+check "读文件的查询走了查询线程，且都答完了" "$API/stats" "j['queries_async'] >= 5 and j['queries_pending'] == 0"
+
 echo "== 停掉 hostpush，对象应在失联时限（30 秒）后判失联"
 kill $PUSH; wait $PUSH 2>/dev/null
 sleep 42

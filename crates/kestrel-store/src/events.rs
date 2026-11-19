@@ -91,7 +91,61 @@ impl EventLog {
 
     /// `from_ms <= 时间 <= to_ms` 的事件，按写入顺序；超过 `limit` 条时留最新的。
     pub fn query(&mut self, from_ms: i64, to_ms: i64, obj: Option<u64>, limit: usize) -> io::Result<Vec<Event>> {
+        self.plan_query(from_ms, to_ms, obj, limit)?.run()
+    }
+
+    /// [`EventLog::query`] 的前一半：把写缓冲写进文件，记下要查什么。读文件在 [`EventQuery::run`]。
+    pub fn plan_query(&mut self, from_ms: i64, to_ms: i64, obj: Option<u64>, limit: usize) -> io::Result<EventQuery> {
         self.flush()?;
+        Ok(EventQuery { dir: self.dir.clone(), from_ms, to_ms, obj, limit })
+    }
+
+    /// 删掉 `keep_days` 天以前的文件，返回删了几个。
+    pub fn gc(&mut self, now: u32, keep_days: u32) -> io::Result<usize> {
+        let today = now / 86400;
+        let mut removed = 0;
+        for day in list_days(&self.dir)? {
+            if day.saturating_add(keep_days) < today {
+                fs::remove_file(day_path(&self.dir, day))?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// 目录里现有的各天的日序号。
+fn list_days(dir: &Path) -> io::Result<Vec<u32>> {
+    let mut days = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = match name.to_str() {
+            Some(n) => n,
+            None => continue,
+        };
+        if let Some(d) = name.strip_prefix("ev-").and_then(|s| s.strip_suffix(".log")) {
+            if let Ok(v) = d.parse::<u32>() {
+                days.push(v);
+            }
+        }
+    }
+    Ok(days)
+}
+
+/// 一次事件查询：[`EventLog::plan_query`] 生成，[`EventQuery::run`] 可以在任何线程执行。
+/// 执行期间主线程照常追加：读到残缺的尾巴就停，期间被删掉的过期文件跳过。
+pub struct EventQuery {
+    dir: PathBuf,
+    from_ms: i64,
+    to_ms: i64,
+    obj: Option<u64>,
+    limit: usize,
+}
+
+impl EventQuery {
+    pub fn run(self) -> io::Result<Vec<Event>> {
+        let EventQuery { dir, from_ms, to_ms, obj, limit } = self;
         let mut out = Vec::new();
         if to_ms < from_ms || to_ms < 0 {
             return Ok(out);
@@ -100,10 +154,10 @@ impl EventLog {
         let d1 = (to_ms / 86_400_000).min(u32::MAX as i64) as u32;
         // 事件按收到的那天归档，时间戳可能略早于收到时间，所以多看后一天。
         let last = d1.saturating_add(1);
-        let mut days: Vec<u32> = self.list_days()?.into_iter().filter(|d| *d >= d0 && *d <= last).collect();
+        let mut days: Vec<u32> = list_days(&dir)?.into_iter().filter(|d| *d >= d0 && *d <= last).collect();
         days.sort_unstable();
         for day in days {
-            let data = match fs::read(day_path(&self.dir, day)) {
+            let data = match fs::read(day_path(&dir, day)) {
                 Ok(d) => d,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -140,38 +194,6 @@ impl EventLog {
             out.drain(..cut);
         }
         Ok(out)
-    }
-
-    /// 目录里现有的各天的日序号。
-    fn list_days(&self) -> io::Result<Vec<u32>> {
-        let mut days = Vec::new();
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = match name.to_str() {
-                Some(n) => n,
-                None => continue,
-            };
-            if let Some(d) = name.strip_prefix("ev-").and_then(|s| s.strip_suffix(".log")) {
-                if let Ok(v) = d.parse::<u32>() {
-                    days.push(v);
-                }
-            }
-        }
-        Ok(days)
-    }
-
-    /// 删掉 `keep_days` 天以前的文件，返回删了几个。
-    pub fn gc(&mut self, now: u32, keep_days: u32) -> io::Result<usize> {
-        let today = now / 86400;
-        let mut removed = 0;
-        for day in self.list_days()? {
-            if day.saturating_add(keep_days) < today {
-                fs::remove_file(day_path(&self.dir, day))?;
-                removed += 1;
-            }
-        }
-        Ok(removed)
     }
 }
 

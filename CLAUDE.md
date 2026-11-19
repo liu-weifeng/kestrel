@@ -10,6 +10,8 @@
   并说明旧文件怎么办。
 - `kestrel-store` 不开线程、不取系统时间：当前时间由调用方传入。新逻辑保持这一点，测试才能是确定的。
   封存也一样：store 只给出 `next_seal` → `SealJob::run` → `finish_seal` 三步，线程由 `kestreld` 开；同一时间只能有一个封存任务在外面。
+- 主线程（epoll 循环）里不做可能等磁盘的读：读文件的查询一律走 `plan_*`（主线程，只动内存）→ `run`（查询线程）。
+  新加查询接口时照这个拆；`run` 那一半不能碰 Store，只能用计划里带的句柄、路径和拷出来的数据。
 - 落盘顺序「先原始层、后聚合层」是崩溃恢复（§5.5）的前提，不要改。
 - 封存后被取代的旧日志必须等下一次 `syncfs` 成功后才删（`take_superseded` → 同步 → `remove_superseded`），不要提前删。
 - `cargo build --release --examples` 不会重建 `kestreld`，要带 `--bins`。

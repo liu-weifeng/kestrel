@@ -1,0 +1,11 @@
+[package]
+name = "kestrel-client"
+description = "kestrel Rust SDK：后台连接、断线重连、未确认缓冲（设计 §3.4、§10）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kestrel-proto = { workspace = true }

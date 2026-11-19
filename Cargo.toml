@@ -1,0 +1,29 @@
+# kestrel — 推送式轻量监控框架
+#
+# 设计文档：ferrostack/docs/kestrel-design.md（下文 § 引用均指该文档）。
+# 依赖方向：proto → store → kestreld；proto → client。
+#
+# 状态：框架代码已写，未编译、未测试（见 README.md）。
+[workspace]
+resolver = "2"
+members = ["crates/*", "bins/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["kestrel contributors"]
+rust-version = "1.74"
+
+[workspace.dependencies]
+kestrel-proto = { path = "crates/kestrel-proto" }
+kestrel-store = { path = "crates/kestrel-store" }
+kestrel-client = { path = "crates/kestrel-client" }
+
+# 唯一的外部依赖（版本与 petrel 工作区对齐）
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+debug = 1

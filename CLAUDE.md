@@ -1,0 +1,14 @@
+# kestrel — 协作约定
+
+- 设计文档是 `../docs/kestrel-design.md`（ferrostack 顶层仓）。改行为先改文档再改代码；代码注释用 `§x.y` 指向它。
+- **开发机不编译、不测试**；编译 / 测试在测试机上做。写代码要尽量保证可编译，但不要为此在开发机跑 cargo / cc。
+- 依赖：`kestrel-proto`、`kestrel-store`、`kestrel-client` 只用标准库；`kestreld` 只多一个 `libc`。
+  加依赖前先想能不能不加，「资源占用低、部署简单」是这个项目存在的理由。
+- 线上协议（`kestrel-proto`）改动必须同时改三处 SDK：`crates/kestrel-client`、`sdk/python/kestrel.py`、`sdk/c/kestrel.c`，
+  以及设计文档 §3.2 的表。不兼容的改动要升 `PROTO_VERSION`。
+- 盘上格式（`tsfile.rs` 的文件头与行、`cell.rs` 的单元、`burst.rs`、`events.rs`、`registry.rs` 的记录）改动要升对应的版本号或魔数，
+  并说明旧文件怎么办。
+- `kestrel-store` 不开线程、不取系统时间：当前时间由调用方传入。新逻辑保持这一点，测试才能是确定的。
+- 落盘顺序「先原始行、后聚合行」是崩溃恢复（§5.5）的前提，不要改。
+- C SDK 里往缓冲区写多个字段时每个 `put_*` 单独成句，不要写成 `a | b | c`（操作数求值顺序没有保证）。
+- 不要在仓库里放 `target/` 产物。

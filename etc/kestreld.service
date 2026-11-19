@@ -1,0 +1,15 @@
+[Unit]
+Description=kestrel monitoring server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/kestreld --config /etc/kestrel/kestreld.conf
+Restart=on-failure
+RestartSec=2
+# SIGTERM 时 kestreld 会把内存里的数据写完并同步后退出。
+TimeoutStopSec=60
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

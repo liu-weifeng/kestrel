@@ -1,0 +1,17 @@
+[package]
+name = "kestreld"
+description = "kestrel 服务端：接收推送、落盘、提供查询（设计 §8、§9）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kestreld"
+path = "src/main.rs"
+
+[dependencies]
+kestrel-proto = { workspace = true }
+kestrel-store = { workspace = true }
+libc = { workspace = true }

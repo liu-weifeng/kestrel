@@ -7,7 +7,9 @@
 设计文档：[`../docs/kestrel-design.md`](../docs/kestrel-design.md)（代码注释里的 `§x.y` 指向它）。
 
 **状态：2026-11-19 在 10.8.1.195（Rust 1.93）上编译通过，45 个单测 / 集成测试和端到端脚本 `tests/e2e.sh`（20 项）全过。**
-没测过的：1 万对象规模下的内存 / CPU / 落盘量；Python、C 两个 SDK 只过了语法 / 编译，没有对着服务端跑过。
+1 万对象 × 16 字段 × 10 秒的规模测试（`tests/scale.sh`，机械盘）也跑过：RSS 95 MB、CPU 0.8% 单核，
+但落盘写放大约 14 倍（2.8 MB/s），机械盘上 `syncfs` 一次要几秒到几十秒，详见设计文档 §12.1。
+没测过的：SSD / NVMe 上的规模表现；Python、C 两个 SDK 只过了语法 / 编译，没有对着服务端跑过。
 
 ## 布局
 
@@ -28,6 +30,7 @@ cargo build --release --bins --examples
 cargo test
 cc -std=c11 -Wall -Wextra -c sdk/c/kestrel.c -o /tmp/kestrel.o
 tests/e2e.sh /data/kestrel-e2e  # 约 2.5 分钟：查询接口、kill -9 重启恢复、突发片段、失联、正常退出
+tests/scale.sh /data/kestrel-scale 10000 16 10 720   # 约 15 分钟：规模；会持续写盘
 ```
 
 手工试：
@@ -45,7 +48,6 @@ curl -s 'http://127.0.0.1:7411/api/v1/bursts?key=sim/0&data=0'
 curl -s 'http://127.0.0.1:7411/api/v1/events?from=-600'
 ```
 
-还没做的是设计文档 §12 第 5 步：1 万对象看资源。
 
 ## 接入一个服务
 

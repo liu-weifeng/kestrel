@@ -14,7 +14,7 @@
 页缓存命中时 2–3 ms，完全没命中时平均 0.3–0.5 秒、最慢 0.9 秒，详见 §12.2。
 读文件的查询在查询线程里做，不挡收数（`tests/coldquery.sh`，2000 对象边收数边发 200 个冷查询）：最慢的查询 455 ms，
 主线程在单个查询请求上最多被占 30 ms，详见 §12.3。
-没测过的：SSD / NVMe 上的规模表现；Python、C 两个 SDK 只过了语法 / 编译，没有对着服务端跑过。
+没测过的：SSD / NVMe 上的规模表现；Python、C 两个 SDK 只过了语法 / 编译，没有对着服务端跑过（Python SDK 的端到端脚本 `tests/sdk_python_e2e.sh` 已写好，待在测试机上跑）。
 
 ## 布局
 
@@ -35,6 +35,7 @@ cargo build --release --bins --examples
 cargo test
 cc -std=c11 -Wall -Wextra -c sdk/c/kestrel.c -o /tmp/kestrel.o
 tests/e2e.sh /data/kestrel-e2e  # 约 2.5 分钟：查询接口、kill -9 重启恢复、突发片段、失联、正常退出
+tests/sdk_python_e2e.sh         # 约 1.5 分钟：Python SDK 口令校验、注册推送、kill -9 后重连重发、gone 注销
 tests/scale.sh /data/kestrel-scale 10000 16 10 2700  # 约 50 分钟：规模；会持续写盘
 tests/longrange.sh /data/kestrel-lr  # 长范围查询的冷 / 热耗时；会丢页缓存，跑完删自己的数据
 tests/coldquery.sh /data/kestrel-cold  # 约 6 分钟：边收数边发冷查询，看主循环被占多久；会丢页缓存

@@ -45,7 +45,7 @@ start_server() {
 #   $DATA/phase = gone  调 gone() 后 flush，写 $DATA/gone.done
 #   $DATA/phase = stop  close 退出
 cat >"$DATA/producer.py" <<'PYEOF'
-import os, sys, time
+import os, sys, threading, time
 sys.path.insert(0, os.environ["SDK_DIR"])
 import kestrel
 
@@ -67,27 +67,42 @@ st = bad.stats()
 out.write("BAD connected=%s last_error=%s\n" % (st["connected"], st["last_error"]))
 bad.close()
 
-# 2) 正确口令
+# 2) 正确口令：独立采集线程每秒推一行，避免主线程调 flush() 等落盘时停拍造成人为缺口
 c = kestrel.Client("127.0.0.1:" + port, source="sdk-e2e", token=token)
 sid = c.schema("t.v1", [kestrel.gauge("v", "", floor=1), kestrel.counter("n", "")])
 obj = c.object("t/a", sid, interval=1, attrs={"host": "h1", "role": "sdk-e2e"})
-i = 0
+stop_push = threading.Event()
+
+def pusher():
+    i = 0
+    next_t = int(time.time())
+    while not stop_push.is_set():
+        i += 1
+        obj.push([float(i % 7), i * 10], ts_ms=next_t * 1000)
+        next_t += 1
+        wait_s = max(0.0, next_t - time.time())
+        if stop_push.wait(wait_s):
+            break
+
+pt = threading.Thread(target=pusher, daemon=True)
+pt.start()
+
 while True:
     p = phase()
-    if p == "run":
-        i += 1
-        obj.push([float(i % 7), i * 10])
-        time.sleep(1)
-    elif p == "flush":
+    if p == "flush":
         out.write("FLUSH %s\n" % c.flush(timeout=60))
         open(os.path.join(data, "flush.done"), "w").close()
         open(os.path.join(data, "phase"), "w").write("run")
     elif p == "gone":
+        stop_push.set()
+        pt.join(timeout=2.0)
         obj.gone()
         out.write("GONE_FLUSH %s\n" % c.flush(timeout=60))
         open(os.path.join(data, "gone.done"), "w").close()
         open(os.path.join(data, "phase"), "w").write("idle")
     elif p == "stop":
+        stop_push.set()
+        pt.join(timeout=2.0)
         st = c.stats()
         out.write("FINAL %s\n" % st)
         c.close()
@@ -150,8 +165,11 @@ echo "== gone() 注销"
 rm -f "$DATA/gone.done"; echo gone >"$DATA/phase"
 wait_file "$DATA/gone.done" 70 || bad "gone 后 flush 在 70 秒内没有返回"
 sleep 2
-check "注销后对象退役" "$API/objects?class=t" "j['total'] == 1 and j['objects'][0]['state'] == 'retired'"
-check "注销后历史仍可查" "$API/series?key=t/a&from=-120&tier=0&fields=v" "len(j['t']) >= 30"
+check "注销后对象退役并改名让出原键" "$API/objects?class=t" \
+    "j['total'] == 1 and j['objects'][0]['state'] == 'retired' and j['objects'][0]['key'] == 't/a#1'"
+check "注销后原键已释放" "$API/series?key=t/a&from=-120&tier=0&fields=v" "'error' in j"
+check "注销后按退役键与对象 id 历史仍可查" "$API/series?id=1&from=-120&tier=0&fields=v" "len(j['t']) >= 30"
+check "注销后按 t/a#1 键历史仍可查" "$API/series?key=t/a%231&from=-120&tier=0&fields=v" "len(j['t']) >= 30"
 
 echo stop >"$DATA/phase"
 wait $PROD 2>/dev/null

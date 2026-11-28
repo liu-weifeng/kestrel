@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use kestrel_proto::{split_frame, Frame, MAX_FRAME};
+use kestrel_proto::{errcode, split_frame, Frame, MAX_FRAME};
 use kestrel_store::{SealDone, SealJob, Store};
 
 use crate::config::Config;
@@ -46,12 +46,46 @@ const EV_ERR: u32 = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
 
 /// 查询连接多久没动静就断开（秒）。
 const HTTP_IDLE: u32 = 30;
+/// 尚未完成 HELLO 握手的接入连接的超时上限（秒，OT-S03）。
+pub const HELLO_TIMEOUT: u32 = 10;
+/// 尚未完成 HELLO 握手前允许的最大帧长（16 KiB，OT-S03）。
+pub const MAX_HELLO_FRAME: usize = 16 * 1024;
+/// 为 HTTP 查询独立预留的连接槽位数，避免 7410 接入洪泛饿死 7411 查询（OT-S03）。
+pub const HTTP_RESERVED_CONNS: usize = 256;
 /// 会话记忆保留多久（秒）。
 const SESSION_KEEP: u32 = 3600;
 /// 交给查询线程、还没答完的请求最多这么多，再来的直接回 503。
 const MAX_QUERY_QUEUE: usize = 256;
 /// 发不出去的输出积到这么多就断开这条连接。
 const MAX_WBUF: usize = 64 << 20;
+
+/// 判断是否允许接收一条新连接（OT-S03：HTTP 拥有独立槽位，接入连接受扣减预留后的上限约束）。
+pub fn can_accept_conn(is_http: bool, n_ingest: usize, n_http: usize, max_conns: usize) -> bool {
+    if is_http {
+        n_http < HTTP_RESERVED_CONNS
+    } else {
+        let ingest_cap = if max_conns > HTTP_RESERVED_CONNS {
+            max_conns - HTTP_RESERVED_CONNS
+        } else {
+            max_conns
+        };
+        n_ingest < ingest_cap
+    }
+}
+
+/// 校验 HELLO 完成前的入站缓冲，超过 16 KiB 或帧头声明非法长度立即报错断开（OT-S03）。
+pub fn check_pre_hello_buf(buf: &[u8]) -> Result<(), &'static str> {
+    if buf.len() >= 4 {
+        let flen = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        if flen == 0 || flen > MAX_HELLO_FRAME {
+            return Err("pre-HELLO frame exceeds 16 KiB");
+        }
+    }
+    if buf.len() > MAX_HELLO_FRAME + 4 {
+        return Err("pre-HELLO buffer exceeds 16 KiB");
+    }
+    Ok(())
+}
 
 pub fn now_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -132,6 +166,7 @@ struct Conn {
     want_out: bool,
     /// 输出发完后断开。
     close_after_write: bool,
+    accepted_at: u32,
     last_io: u32,
     /// 查询连接：请求已经交给查询线程、还在等结果（记的是收到请求的时刻）。
     pending: Option<Instant>,
@@ -164,6 +199,8 @@ pub struct Server {
     sync_superseded: Vec<std::path::PathBuf>,
     last_flush: u32,
     last_tick: u32,
+    last_reap: u32,
+    last_tick_mono: Instant,
     started: u32,
     frames: u64,
     acks: u64,
@@ -263,11 +300,26 @@ fn spawn_queriers(n: usize, efd: RawFd) -> io::Result<(Sender<(u64, http::Job)>,
     Ok((job_tx, done_rx))
 }
 
+fn statvfs_free_bytes(dir: &std::path::Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(cpath.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        let frsize = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+        Some((st.f_bavail as u64).saturating_mul(frsize))
+    }
+}
+
 impl Server {
     pub fn new(cfg: Config) -> Result<Server, String> {
         let now = (now_ms() / 1000) as u32;
-        let store = Store::open(std::path::Path::new(&cfg.data), cfg.store.clone(), now)
+        let mut store = Store::open(std::path::Path::new(&cfg.data), cfg.store.clone(), now)
             .map_err(|e| format!("open store at {}: {}", cfg.data, e))?;
+        store.set_free_space_fn(statvfs_free_bytes, now);
         let ingest_l = TcpListener::bind(&cfg.listen).map_err(|e| format!("listen {}: {}", cfg.listen, e))?;
         let http_l = TcpListener::bind(&cfg.http).map_err(|e| format!("listen {}: {}", cfg.http, e))?;
         let io_err = |e: io::Error| format!("setup: {}", e);
@@ -302,6 +354,8 @@ impl Server {
             sync_superseded: Vec::new(),
             last_flush: now,
             last_tick: now,
+            last_reap: now,
+            last_tick_mono: Instant::now(),
             started: now,
             frames: 0,
             acks: 0,
@@ -384,9 +438,8 @@ impl Server {
                     return;
                 }
             };
-            let open = self.conns.len() - self.free.len();
-            if open >= self.cfg.max_conns {
-                log!("too many connections, dropping {}", addr);
+            if !can_accept_conn(is_http, self.n_ingest, self.n_http, self.cfg.max_conns) {
+                log!("too many {} connections, dropping {}", if is_http { "http" } else { "ingest" }, addr);
                 continue;
             }
             if stream.set_nonblocking(true).is_err() {
@@ -427,6 +480,7 @@ impl Server {
                 wpos: 0,
                 want_out: false,
                 close_after_write: false,
+                accepted_at: now,
                 last_io: now,
                 pending: None,
                 kind: if is_http { ConnKind::Http } else { ConnKind::Ingest(IngestState::default()) },
@@ -458,9 +512,8 @@ impl Server {
         }
     }
 
-    /// 读入并处理。返回 `true` 表示这条连接该关了。
-    fn read_conn(&mut self, idx: usize, now: u32) -> bool {
-        let info = ServerInfo {
+    fn server_info(&self) -> ServerInfo {
+        ServerInfo {
             started: self.started,
             ingest_conns: self.n_ingest,
             http_conns: self.n_http,
@@ -480,23 +533,37 @@ impl Server {
             query_ms_last: self.query_ms_last,
             query_ms_max: self.query_ms_max,
             http_main_ms_max: self.http_main_ms_max,
-        };
+        }
+    }
+
+    /// 读入并处理。返回 `true` 表示这条连接该关了。
+    fn read_conn(&mut self, idx: usize, now: u32) -> bool {
+        let info = self.server_info();
         let conn = match self.conns[idx].as_mut() {
             Some(c) => c,
             None => return true,
         };
         conn.last_io = now;
+        let pre_hello = matches!(&conn.kind, ConnKind::Ingest(st) if !st.hello);
         let mut buf = [0u8; 65536];
         let mut eof = false;
         for _ in 0..16 {
-            match conn.stream.read(&mut buf) {
+            let max_chunk = if pre_hello {
+                (MAX_HELLO_FRAME + 5).saturating_sub(conn.rbuf.len()).max(1).min(buf.len())
+            } else {
+                buf.len()
+            };
+            match conn.stream.read(&mut buf[..max_chunk]) {
                 Ok(0) => {
                     eof = true;
                     break;
                 }
                 Ok(n) => {
                     conn.rbuf.extend_from_slice(&buf[..n]);
-                    if n < buf.len() {
+                    if pre_hello && conn.rbuf.len() > MAX_HELLO_FRAME + 4 {
+                        break;
+                    }
+                    if n < max_chunk {
                         break;
                     }
                 }
@@ -520,6 +587,15 @@ impl Server {
             ConnKind::Ingest(st) => {
                 let mut used = 0usize;
                 loop {
+                    if !st.hello {
+                        if let Err(msg) = check_pre_hello_buf(&rbuf[used..]) {
+                            log!("ingest {}: {}", peer, msg);
+                            Frame::Error { code: errcode::BAD_FRAME, reference: 0, msg: msg.to_string() }.encode(wbuf);
+                            *close_after_write = true;
+                            used = rbuf.len();
+                            break;
+                        }
+                    }
                     match split_frame(&rbuf[used..]) {
                         Ok(Some((ty, payload, n))) => {
                             used += n;
@@ -752,18 +828,40 @@ impl Server {
     }
 
     fn timers(&mut self, now: u32) {
+        if now != self.last_reap {
+            self.last_reap = now;
+            self.reap_idle(now);
+        }
         if now.saturating_sub(self.last_tick) >= 5 {
+            let wall_delta = now.saturating_sub(self.last_tick) as u64;
+            let mono_delta = self.last_tick_mono.elapsed().as_secs();
+            if wall_delta > mono_delta.saturating_add(3600) {
+                log!(
+                    "warning: wall-clock jumped +{}s while monotonic elapsed {}s (OT-S04)",
+                    wall_delta,
+                    mono_delta
+                );
+            }
             self.last_tick = now;
+            self.last_tick_mono = Instant::now();
             let began = Instant::now();
             self.store.tick(now);
             if !self.seal_busy {
                 if let Some(job) = self.store.next_seal(now) {
-                    // 发不出去（线程没了）时任务被丢弃，冻结的日志要到重启才解冻；这种情况不该发生。
-                    self.seal_busy = self.seal_tx.send(job).is_ok();
+                    match self.seal_tx.send(job) {
+                        Ok(()) => self.seal_busy = true,
+                        Err(mpsc::SendError(job)) => {
+                            // D-2: 封存通道断开时立即调 finish_seal 解冻日志并清零 seal_busy，绝不永久卡死。
+                            let done = job.abort(io::Error::other("seal thread disconnected"));
+                            if let Err(e) = self.store.finish_seal(done) {
+                                log!("seal send failed: {}", e);
+                            }
+                            self.seal_busy = false;
+                        }
+                    }
                 }
             }
             self.tick_ms_max = self.tick_ms_max.max(began.elapsed().as_millis() as u64);
-            self.reap_idle(now);
             self.sessions.retain(|_, s| now.saturating_sub(s.last_seen) <= SESSION_KEEP);
         }
         if now.saturating_sub(self.last_flush) >= self.cfg.store.flush_interval && self.in_sync.is_none() {
@@ -813,11 +911,17 @@ impl Server {
         let mut dead = Vec::new();
         for (idx, slot) in self.conns.iter().enumerate() {
             if let Some(conn) = slot {
-                let limit = match conn.kind {
-                    ConnKind::Http => HTTP_IDLE,
-                    ConnKind::Ingest(_) => self.cfg.idle_timeout,
+                let expired = match &conn.kind {
+                    ConnKind::Http => now.saturating_sub(conn.last_io) > HTTP_IDLE,
+                    ConnKind::Ingest(st) if !st.hello => {
+                        now.saturating_sub(conn.accepted_at) > HELLO_TIMEOUT
+                            || now.saturating_sub(conn.last_io) > HELLO_TIMEOUT
+                    }
+                    ConnKind::Ingest(_) => {
+                        self.cfg.idle_timeout > 0 && now.saturating_sub(conn.last_io) > self.cfg.idle_timeout
+                    }
                 };
-                if limit > 0 && now.saturating_sub(conn.last_io) > limit {
+                if expired {
                     dead.push(idx);
                 }
             }
@@ -825,5 +929,73 @@ impl Server {
         for idx in dead {
             self.close_conn(idx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_hello_frame_size_cap_rejects_oversized_frames() {
+        // 合法的短 HELLO 帧头通过
+        let ok_hdr = (128u32).to_le_bytes();
+        assert!(check_pre_hello_buf(&ok_hdr).is_ok());
+
+        // 0 长度或超过 16 KiB 的长度头立即被拒（即使只收到 4 字节）
+        assert!(check_pre_hello_buf(&0u32.to_le_bytes()).is_err());
+        let big_hdr = ((MAX_HELLO_FRAME + 1) as u32).to_le_bytes();
+        assert!(check_pre_hello_buf(&big_hdr).is_err());
+
+        // 未完成握手的缓冲超过 MAX_HELLO_FRAME + 4 立即被拒
+        let mut big_buf = vec![0u8; MAX_HELLO_FRAME + 5];
+        big_buf[..4].copy_from_slice(&(MAX_HELLO_FRAME as u32).to_le_bytes());
+        assert!(check_pre_hello_buf(&big_buf).is_err());
+    }
+
+    #[test]
+    fn http_slots_are_isolated_from_ingest_flood() {
+        // 默认 8192 下接入最多 8192 - 256 = 7936，而 HTTP 仍有 256 个专属槽位
+        assert!(can_accept_conn(false, 7935, 0, 8192));
+        assert!(!can_accept_conn(false, 7936, 0, 8192));
+        assert!(can_accept_conn(true, 7936, 0, 8192));
+        assert!(can_accept_conn(true, 7936, 255, 8192));
+        assert!(!can_accept_conn(true, 0, 256, 8192));
+
+        // 小配额测试场景：接入填满 max_conns=4 后，HTTP 依然畅通
+        assert!(!can_accept_conn(false, 4, 0, 4));
+        assert!(can_accept_conn(true, 4, 0, 4));
+    }
+
+    #[test]
+    fn seal_channel_disconnect_aborts_and_unfreezes_store() {
+        let dir = std::env::temp_dir().join(format!("kestreld-seal-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t0 = 1_700_000_040u32;
+        let mut cfg = kestrel_store::StoreCfg::default();
+        cfg.flush_interval = 10;
+        cfg.max_skew = 10;
+        let mut store = Store::open(&dir, cfg, t0).unwrap();
+        let schema = kestrel_proto::Schema::new("s", vec![kestrel_proto::FieldDef::gauge("g", "")]);
+        let id = store.register("vm/1", &schema, 10, 0, &[], "t", "h", t0).unwrap();
+        let (mask, vals) = kestrel_proto::pack_values(&[Some(1.0f64.to_bits())]);
+        store.push(id, t0 as i64 * 1000, mask, &vals, t0).unwrap();
+        store.flush_all(false, t0).unwrap();
+
+        let (tx, rx) = mpsc::channel::<SealJob>();
+        drop(rx); // 模拟封存线程已退出
+
+        let due = t0 + 2000;
+        let job = store.next_seal(due).unwrap();
+        // 此时窗口日志处于 sealing=true，再取一次应为 None
+        assert!(store.next_seal(due).is_none());
+
+        // 发送失败后立即调 abort + finish_seal：日志必须被解冻，下一轮仍可重试！
+        if let Err(mpsc::SendError(job)) = tx.send(job) {
+            let _ = store.finish_seal(job.abort(io::Error::other("seal thread disconnected")));
+        }
+        assert!(store.next_seal(due).is_some(), "expected log.sealing to be unfrozen after abort");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -37,8 +37,12 @@ const BLK_HDR: usize = 24;
 const SEG_MAGIC: &[u8; 8] = b"KSTLSEG1";
 const ENT: usize = 32;
 const TRAILER: usize = 32;
-/// 日志的写缓冲攒到这么多就先写出去。
+/// 日志的写缓冲攒到这么多就先试着写出去。
 const WBUF_MAX: usize = 1 << 20;
+/// 单个活动日志写盘持续失败时的内存写缓冲硬上限（4 MiB，OT-S02）。
+pub const MAX_WBUF_BYTES: usize = 4 << 20;
+/// 整个段存储所有活动日志合计的内存写缓冲硬上限（64 MiB，OT-S02）。
+pub const MAX_TOTAL_WBUF_BYTES: usize = 64 << 20;
 
 #[derive(Clone, Debug)]
 pub struct TierSpec {
@@ -112,6 +116,8 @@ pub struct SealJob {
     has_old: bool,
     /// `(日志路径, 句柄, 索引副本)`，按写入先后。
     logs: Vec<(PathBuf, File, HashMap<u64, Vec<BlockRef>>)>,
+    #[cfg(test)]
+    panic_in_write: bool,
 }
 
 /// 封存任务的结果，交回 [`SegStore::finish_seal`]。
@@ -182,11 +188,39 @@ impl ReadPlan {
 }
 
 impl SealJob {
-    /// 读旧段和日志，按对象合并、排序，写成新段并改名到位。不碰 [`SegStore`] 的任何内存状态。
+    #[cfg(test)]
+    pub fn force_panic_for_test(&mut self) {
+        self.panic_in_write = true;
+    }
+
+    /// 无法投递到封存线程时立即构造失败结果以便主线程调 `finish_seal` 解冻日志（D-2）。
+    pub fn abort(self, err: io::Error) -> SealDone {
+        let _ = fs::remove_file(self.path.with_extension("seg.tmp"));
+        SealDone {
+            tier: self.tier,
+            key: self.key,
+            logs: self.logs.into_iter().map(|l| l.0).collect(),
+            bytes: 0,
+            elapsed_ms: 0,
+            result: Err(err),
+        }
+    }
+
+    /// 读旧段和日志，按对象合并、排序，写成新段并改名到位。捕获 panic 避免封存线程退出卡死（D-2）。
     pub fn run(self) -> SealDone {
         let began = Instant::now();
         let mut bytes = 0u64;
-        let result = self.write(&mut bytes);
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut b = 0u64;
+            let r = self.write(&mut b);
+            (r, b)
+        })) {
+            Ok((r, b)) => {
+                bytes = b;
+                r
+            }
+            Err(_) => Err(io::Error::other("seal job panicked")),
+        };
         if result.is_err() {
             let _ = fs::remove_file(self.path.with_extension("seg.tmp"));
         }
@@ -210,8 +244,9 @@ impl SealJob {
         } else {
             None
         };
+        // OT-S11: 重封存合并旧 .seg 时严禁把损坏的段静默当成空索引/空行覆盖历史！
         let old_index = match &old {
-            Some(f) => seg_index(f)?,
+            Some(f) => seg_index_strict(f)?,
             None => Vec::new(),
         };
         let mut objs: BTreeSet<u64> = old_index.iter().map(|e| e.obj).collect();
@@ -221,6 +256,10 @@ impl SealJob {
 
         let tmp = self.path.with_extension("seg.tmp");
         let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+        #[cfg(test)]
+        if self.panic_in_write {
+            std::panic::resume_unwind(Box::new("simulated panic inside SealJob::write"));
+        }
         let mut off = 0u64;
         let mut index: Vec<u8> = Vec::with_capacity(objs.len() * ENT);
         let mut count = 0u64;
@@ -232,9 +271,8 @@ impl SealJob {
             }
             if oi < old_index.len() && old_index[oi].obj == obj {
                 if let Some(f) = &old {
-                    if let Some(run) = seg_run(f, &old_index[oi])? {
-                        rows.add(&run, old_index[oi].row_size as usize, 0, u32::MAX);
-                    }
+                    let run = seg_run_strict(f, &old_index[oi])?;
+                    rows.add(&run, old_index[oi].row_size as usize, 0, u32::MAX);
                 }
             }
             for (_, file, log_index) in &self.logs {
@@ -268,9 +306,17 @@ impl SealJob {
         trailer[24..28].copy_from_slice(&crc::crc32(&index).to_le_bytes());
         w.write_all(&trailer)?;
         w.flush()?;
+        w.get_ref().sync_all()?;
         drop(w);
         drop(old);
         fs::rename(&tmp, &self.path)?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir) = File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
         *total = off + index.len() as u64 + TRAILER as u64;
         Ok(())
     }
@@ -284,6 +330,10 @@ pub struct SegStore {
     /// 已被新段取代、等下一次同步完成后删除的日志。
     superseded: Vec<PathBuf>,
     stats: SegStats,
+    /// 单个活动日志 wbuf 上限（默认 4 MiB，测试可调小）。
+    max_wbuf: usize,
+    /// 整个 SegStore wbuf 总上限（默认 64 MiB）。
+    max_total_wbuf: usize,
 }
 
 fn u32_at(b: &[u8], i: usize) -> u32 {
@@ -404,7 +454,16 @@ impl ActiveLog {
         Ok(ActiveLog { path, file, disk_len: pos, wbuf: Vec::new(), created: now, index, sealing: false })
     }
 
-    fn append_block(&mut self, obj: u64, row_size: usize, rows: &[u8]) -> usize {
+    fn append_block(&mut self, obj: u64, row_size: usize, rows: &[u8], max_wbuf: usize, avail_total: usize) -> io::Result<usize> {
+        let padded = pad8(rows.len());
+        let len = BLK_HDR + padded;
+        if self.wbuf.len().saturating_add(len) > WBUF_MAX.min(max_wbuf) || len > avail_total {
+            // 先尝试把已攒的写缓冲刷入磁盘腾空间。
+            let _ = self.write_out();
+        }
+        if self.wbuf.len().saturating_add(len) > max_wbuf {
+            return Err(io::Error::other("active log wbuf cap reached; dropping block"));
+        }
         let off = self.disk_len + self.wbuf.len() as u64;
         let mut tail = [0u8; 12];
         tail[0..4].copy_from_slice(&(row_size as u32).to_le_bytes());
@@ -414,15 +473,12 @@ impl ActiveLog {
         self.wbuf.extend_from_slice(&block_crc(&tail, rows).to_le_bytes());
         self.wbuf.extend_from_slice(&tail);
         self.wbuf.extend_from_slice(rows);
-        let padded = pad8(rows.len());
         self.wbuf.resize(self.wbuf.len() + padded - rows.len(), 0);
-        let len = BLK_HDR + padded;
         self.index.entry(obj).or_default().push(BlockRef { off8: (off / 8) as u32, len: len as u32 });
         if self.wbuf.len() >= WBUF_MAX {
-            // 写不出去就留在缓冲里，下次落盘再试并报错。
             let _ = self.write_out();
         }
-        len
+        Ok(len)
     }
 
     fn write_out(&mut self) -> io::Result<()> {
@@ -528,24 +584,31 @@ fn seg_find(f: &File, obj: u64) -> io::Result<Option<SegEnt>> {
     Ok(None)
 }
 
-/// 整个索引（封存合并时用）。校验不过返回空。
-fn seg_index(f: &File) -> io::Result<Vec<SegEnt>> {
-    let (index_off, count) = match seg_trailer(f)? {
-        Some(x) => x,
-        None => return Ok(Vec::new()),
-    };
+/// 整个索引（重封存合并时用，OT-S11：任何尾部或 CRC 校验错误一律返回 InvalidData 拒绝覆盖）。
+fn seg_index_strict(f: &File) -> io::Result<Vec<SegEnt>> {
     let total = f.metadata()?.len();
+    if total < TRAILER as u64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt segment: truncated trailer"));
+    }
     let mut t = [0u8; TRAILER];
     f.read_exact_at(&mut t, total - TRAILER as u64)?;
+    if &t[0..8] != SEG_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt segment: bad trailer magic"));
+    }
+    let index_off = u64_at(&t, 8);
+    let count = u64_at(&t, 16);
+    if index_off.checked_add(count.saturating_mul(ENT as u64)) != Some(total - TRAILER as u64) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt segment: bad index bounds"));
+    }
     let mut buf = vec![0u8; (count as usize) * ENT];
     f.read_exact_at(&mut buf, index_off)?;
     if crc::crc32(&buf) != u32_at(&t, 24) {
-        return Ok(Vec::new());
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt segment: index crc mismatch"));
     }
     Ok(buf.chunks_exact(ENT).map(seg_ent).collect())
 }
 
-/// 一个对象在段里的那一串行。校验不过返回 `None`。
+/// 一个对象在段里的那一串行（查询路径：校验不过返回 `None`，以便仍有旧日志时从日志兜底读出）。
 fn seg_run(f: &File, e: &SegEnt) -> io::Result<Option<Vec<u8>>> {
     let mut buf = vec![0u8; e.len as usize];
     f.read_exact_at(&mut buf, e.off)?;
@@ -553,6 +616,16 @@ fn seg_run(f: &File, e: &SegEnt) -> io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     Ok(Some(buf))
+}
+
+/// 一个对象在段里的那一串行（重封存路径，OT-S11：CRC 不匹配直接返回 InvalidData 拒绝抹除历史）。
+fn seg_run_strict(f: &File, e: &SegEnt) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; e.len as usize];
+    f.read_exact_at(&mut buf, e.off)?;
+    if crc::crc32(&buf) != e.crc {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt segment: object run crc mismatch"));
+    }
+    Ok(buf)
 }
 
 /// 把一个窗口里某个对象的行（段 + 各日志，按写入先后）加进 `rows`。
@@ -637,7 +710,44 @@ impl SegStore {
             }
             tiers.push(Tier { spec, dir: tdir, wins });
         }
-        Ok(SegStore { tiers, seal_delay, next_gen, superseded: Vec::new(), stats: SegStats::default() })
+        Ok(SegStore {
+            tiers,
+            seal_delay,
+            next_gen,
+            superseded: Vec::new(),
+            stats: SegStats::default(),
+            max_wbuf: MAX_WBUF_BYTES,
+            max_total_wbuf: MAX_TOTAL_WBUF_BYTES,
+        })
+    }
+
+    pub fn set_wbuf_caps(&mut self, per_log: usize, total: usize) {
+        self.max_wbuf = per_log.max(BLK_HDR + 64);
+        self.max_total_wbuf = total.max(self.max_wbuf);
+    }
+
+    pub fn total_wbuf_bytes(&self) -> usize {
+        let mut sum = 0usize;
+        for t in &self.tiers {
+            for w in t.wins.values() {
+                for l in &w.logs {
+                    sum = sum.saturating_add(l.wbuf.len());
+                }
+            }
+        }
+        sum
+    }
+
+    #[cfg(test)]
+    pub fn redirect_logs_to_file_for_test(&mut self, target: &Path) -> io::Result<()> {
+        for t in &mut self.tiers {
+            for w in t.wins.values_mut() {
+                for l in &mut w.logs {
+                    l.file = OpenOptions::new().read(true).write(true).open(target)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn stats(&self) -> &SegStats {
@@ -659,12 +769,14 @@ impl SegStore {
         if row_size < 4 || rows.len() % row_size != 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad row size"));
         }
-        let t = &mut self.tiers[tier];
-        let window = t.spec.window;
+        let max_wbuf = self.max_wbuf;
+        let max_total = self.max_total_wbuf;
+        let mut cur_total = self.total_wbuf_bytes();
         let n = rows.len() / row_size;
         let mut i = 0;
         while i < n {
             let ts = u32_at(rows, i * row_size);
+            let window = self.tiers[tier].spec.window;
             let start = ts - ts % window;
             let mut j = i + 1;
             while j < n {
@@ -674,6 +786,17 @@ impl SegStore {
                 }
                 j += 1;
             }
+            let chunk = &rows[i * row_size..j * row_size];
+            let need = BLK_HDR + pad8(chunk.len());
+            if cur_total.saturating_add(need) > max_total {
+                let _ = self.flush_writes();
+                cur_total = self.total_wbuf_bytes();
+                if cur_total.saturating_add(need) > max_total {
+                    return Err(io::Error::other("store total wbuf budget reached; dropping block"));
+                }
+            }
+            let avail_total = max_total.saturating_sub(cur_total);
+            let t = &mut self.tiers[tier];
             let key = (start, window);
             let win = t.wins.entry(key).or_default();
             if win.logs.last().map(|l| l.sealing).unwrap_or(true) {
@@ -682,7 +805,10 @@ impl SegStore {
                 win.logs.push(ActiveLog::create(log_path(&t.dir, key, gen), now)?);
             }
             let last = win.logs.len() - 1;
-            let len = win.logs[last].append_block(obj, row_size, &rows[i * row_size..j * row_size]);
+            let before = win.logs[last].wbuf.len();
+            let len = win.logs[last].append_block(obj, row_size, chunk, max_wbuf, avail_total)?;
+            let after = win.logs[last].wbuf.len();
+            cur_total = cur_total.saturating_sub(before).saturating_add(after);
             self.stats.blocks += 1;
             self.stats.bytes_appended += len as u64;
             i = j;
@@ -806,6 +932,47 @@ impl SegStore {
         done
     }
 
+    /// 磁盘预算或空闲空间告警时，主动淘汰所有层里结束时间最早且未在封存中的一个旧窗口（OT-S01）。
+    /// 只在某层拥有超过 1 个窗口时优先淘汰历史窗口；若所有层都只有 1 个窗口则淘汰最早的那个窗口。
+    pub fn evict_oldest_window(&mut self) -> u64 {
+        let mut best_multi: Option<(usize, (u32, u32), u64)> = None;
+        let mut best_any: Option<(usize, (u32, u32), u64)> = None;
+        for (ti, t) in self.tiers.iter().enumerate() {
+            let count = t.wins.len();
+            for (k, w) in &t.wins {
+                if w.logs.iter().any(|l| l.sealing) {
+                    continue;
+                }
+                let end = k.0 as u64 + k.1 as u64;
+                if count > 1 && best_multi.map(|b| end < b.2).unwrap_or(true) {
+                    best_multi = Some((ti, *k, end));
+                }
+                if best_any.map(|b| end < b.2).unwrap_or(true) {
+                    best_any = Some((ti, *k, end));
+                }
+            }
+        }
+        let (ti, key, _) = match best_multi.or(best_any) {
+            Some(x) => x,
+            None => return 0,
+        };
+        let t = &mut self.tiers[ti];
+        let mut freed = 0u64;
+        if let Some(win) = t.wins.remove(&key) {
+            if win.has_seg {
+                let sp = seg_path(&t.dir, key);
+                freed += fs::metadata(&sp).map(|m| m.len()).unwrap_or(0);
+                let _ = fs::remove_file(sp);
+            }
+            for log in win.logs {
+                freed += fs::metadata(&log.path).map(|m| m.len()).unwrap_or(0);
+                let _ = fs::remove_file(&log.path);
+            }
+            self.stats.windows_expired += 1;
+        }
+        freed.max(1)
+    }
+
     /// 某一层里到期该封存的一个窗口：窗口结束、且它最新的日志建立之后都过了等待期，并且没有正在封存。
     fn due_in(&self, ti: usize, now: u32) -> Option<(u32, u32)> {
         let t = &self.tiers[ti];
@@ -851,7 +1018,15 @@ impl SegStore {
         for log in &mut win.logs {
             log.sealing = true;
         }
-        Ok(SealJob { tier: ti, key, path, has_old: win.has_seg, logs })
+        Ok(SealJob {
+            tier: ti,
+            key,
+            path,
+            has_old: win.has_seg,
+            logs,
+            #[cfg(test)]
+            panic_in_write: false,
+        })
     }
 
     /// 登记一个封存任务的结果。成功：这个窗口改用新段，被合并的日志记入待删清单
@@ -1154,21 +1329,59 @@ mod tests {
         s.append(0, 1, RS, &rows(&[(T0 + 10, 1), (T0 + 20, 2)]), T0).unwrap();
         s.append(0, 2, RS, &rows(&[(T0 + 10, 7)]), T0).unwrap();
         assert_eq!(s.maintain(T0 + 130).unwrap(), 1);
-        // 「崩溃」：旧日志还没删，新段的内容其实没落盘——这里把段的数据区弄坏来模拟。
+        // 段已经损坏但旧日志尚未删除：读路径靠日志兜底不丢数据；重封存遇到损坏旧段必须报 InvalidData 而绝不静默擦除历史（OT-S11）。
         drop(s);
         let seg = dir.join("raw").join(format!("{}-100.seg", T0));
         let f = OpenOptions::new().write(true).open(&seg).unwrap();
         f.write_all_at(&[0xff; 8], 4).unwrap();
         drop(f);
         let mut s = SegStore::open(&dir, specs(), 30, T0 + 200).unwrap();
-        // 段里对象 1 的那一串校验不过，但日志还在
         assert_eq!(read(&s, 1, 0, u32::MAX), vec![(T0 + 10, 1), (T0 + 20, 2)]);
         assert_eq!(read(&s, 2, 0, u32::MAX), vec![(T0 + 10, 7)]);
-        // 再封一次，得到完好的段
-        assert_eq!(s.maintain(T0 + 300).unwrap(), 1);
-        SegStore::remove_superseded(&s.take_superseded());
+        let err = s.maintain(T0 + 300).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(s.take_superseded().is_empty(), "corrupt reseal must not mark log superseded");
         assert_eq!(read(&s, 1, 0, u32::MAX), vec![(T0 + 10, 1), (T0 + 20, 2)]);
         assert_eq!(read(&s, 2, 0, u32::MAX), vec![(T0 + 10, 7)]);
+    }
+
+    #[test]
+    fn seal_job_catches_panic_cleans_tmp_and_unfreezes_logs() {
+        let dir = tmpdir("seg-panic");
+        let mut s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+        s.append(0, 1, RS, &rows(&[(T0 + 10, 11)]), T0).unwrap();
+        let mut job = s.next_seal(T0 + 130).unwrap().unwrap();
+        job.force_panic_for_test();
+        let done = job.run();
+        assert!(done.result.is_err());
+        assert!(!dir.join("raw").join(format!("{}-100.seg.tmp", T0)).exists());
+        assert!(s.finish_seal(done).is_err());
+        // 日志已解冻：下一轮可以正常重试封存成功
+        let job2 = s.next_seal(T0 + 140).unwrap().unwrap();
+        let done2 = job2.run();
+        assert!(done2.result.is_ok());
+        s.finish_seal(done2).unwrap();
+        assert_eq!(read(&s, 1, 0, u32::MAX), vec![(T0 + 10, 11)]);
+    }
+
+    #[test]
+    fn wbuf_cap_drops_blocks_under_enospc_without_unbounded_growth() {
+        let dir = tmpdir("seg-wbuf-cap");
+        let mut s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+        s.set_wbuf_caps(256, 512);
+        // Create initial log file, then point its fd at /dev/full so write_out fails with ENOSPC even as root!
+        s.append(0, 1, RS, &rows(&[(T0 + 10, 1)]), T0).unwrap();
+        s.redirect_logs_to_file_for_test(Path::new("/dev/full")).unwrap();
+
+        let mut errs = 0;
+        for i in 1..50u32 {
+            if s.append(0, 1, RS, &rows(&[(T0 + 10 + i, i as u64)]), T0).is_err() {
+                errs += 1;
+            }
+        }
+        assert!(errs > 0, "expected wbuf cap to drop blocks once /dev/full blocks flushing");
+        assert!(s.total_wbuf_bytes() <= 256, "wbuf exceeded cap: {}", s.total_wbuf_bytes());
+        assert!(s.flush_writes().is_err(), "flush_writes must report ENOSPC so durable ACK does not advance");
     }
 
     #[test]

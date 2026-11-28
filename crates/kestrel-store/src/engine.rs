@@ -15,13 +15,18 @@ use kestrel_proto::{Kind, Schema, FLAG_NO_BURST};
 use crate::burst::{self, Segment};
 use crate::cell::Cell;
 use crate::detect::{DetectCfg, Detector};
-use crate::events::{Event, EventLog, EventQuery};
+use crate::events::{Event, EventLog, EventQuery, DEFAULT_EVENTS_MAX_DAY_BYTES};
 use crate::registry::{class_of, ObjMeta, ObjState, Registry};
 use crate::rows::{self, AggRow, TierCfg};
 use crate::seg::{ReadPlan, SealDone, SealJob, SegStats, SegStore, TierSpec};
 
 /// 服务端自己产生的事件的来源名。
 pub const SELF_SOURCE: &str = "kestreld";
+pub const DEFAULT_MAX_OBJECTS: usize = 50_000;
+pub const DEFAULT_MAX_DISK_BYTES: u64 = 8 << 30;
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 1 << 30;
+const CLOCK_JUMP_THRESHOLD_SECS: u32 = 3600;
+const CLOCK_JUMP_SUSTAINED_SAMPLES: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct StoreCfg {
@@ -46,6 +51,14 @@ pub struct StoreCfg {
     /// 退役多久后删除文件。0 = 不删。
     pub purge_after: u32,
     pub events_keep_days: u32,
+    /// 单日事件日志文件最大字节数（默认 64 MiB，0 = 不限；OT-S01 / OT-S13）。
+    pub events_max_day_bytes: u64,
+    /// 注册表最大对象数上限（默认 50,000，0 = 不限；OT-S01）。
+    pub max_objects: usize,
+    /// 数据目录最大磁盘占用预算（默认 8 GiB，0 = 不限；OT-S01）。
+    pub max_disk_bytes: u64,
+    /// 数据所在文件系统至少保留的可用字节数（默认 1 GiB，0 = 不校验；OT-S01）。
+    pub min_free_bytes: u64,
     pub burst_enabled: bool,
     pub detect: DetectCfg,
     /// 每对象片段文件的上限（字节）。0 = 不设上限。
@@ -162,6 +175,10 @@ impl Default for StoreCfg {
             retire_after: 86400,
             purge_after: 30 * 86400,
             events_keep_days: 90,
+            events_max_day_bytes: DEFAULT_EVENTS_MAX_DAY_BYTES,
+            max_objects: DEFAULT_MAX_OBJECTS,
+            max_disk_bytes: DEFAULT_MAX_DISK_BYTES,
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
             burst_enabled: true,
             detect: DetectCfg::default(),
             burst_file_max: 256 * 1024,
@@ -590,7 +607,7 @@ enum FlushMode {
 }
 
 /// 把对象的待写数据追加进段存储（§5.3）。原始行先于聚合行，恢复依赖这一点（§5.5）。
-/// 这里只进段存储的写缓冲；写文件在 `Store::flush_all` 末尾统一做。
+/// 若段存储写缓冲已达硬上限（磁盘满），丢弃当前待写块并返回错误（OT-S02：防止内存无限膨胀且阻止推进持久 ACK）。
 fn flush_obj(seg: &mut SegStore, id: u64, o: &mut LiveObj, mode: FlushMode, now: u32) -> io::Result<()> {
     let nf = o.kinds.len();
     if !o.pending.is_empty() {
@@ -598,13 +615,14 @@ fn flush_obj(seg: &mut SegStore, id: u64, o: &mut LiveObj, mode: FlushMode, now:
         for (ts, vals) in &o.pending {
             rows::encode_raw(*ts, vals, nf, &mut buf);
         }
-        seg.append(o.raw_tier, id, rows::raw_size(nf), &buf, now)?;
         o.pending.clear();
+        seg.append(o.raw_tier, id, rows::raw_size(nf), &buf, now)?;
     }
     if !o.closed.is_empty() {
+        let closed = std::mem::take(&mut o.closed);
         for k in 0..o.accs.len() {
             let mut buf = Vec::new();
-            for (kk, row) in &o.closed {
+            for (kk, row) in &closed {
                 if *kk == k {
                     rows::encode_agg(row, nf, &mut buf);
                 }
@@ -613,7 +631,6 @@ fn flush_obj(seg: &mut SegStore, id: u64, o: &mut LiveObj, mode: FlushMode, now:
                 seg.append(o.tiers[k], id, rows::agg_size(nf), &buf, now)?;
             }
         }
-        o.closed.clear();
     }
     match mode {
         FlushMode::Normal => {}
@@ -626,21 +643,29 @@ fn flush_obj(seg: &mut SegStore, id: u64, o: &mut LiveObj, mode: FlushMode, now:
                 let mut buf = Vec::new();
                 rows::encode_snapshot(now, &snap, nf, &mut buf);
                 let open_tier = seg.tier_named("open").unwrap_or(0);
-                seg.append(open_tier, id, buf.len(), &buf, now)?;
                 for a in &mut o.accs {
                     a.dirty_snap = false;
                 }
+                seg.append(open_tier, id, buf.len(), &buf, now)?;
             }
         }
         FlushMode::Final => {
+            let mut first_err: Option<io::Error> = None;
             for k in 0..o.accs.len() {
                 if o.accs[k].has_data() && o.accs[k].dirty_tier {
                     let mut buf = Vec::new();
                     rows::encode_agg(&o.accs[k].to_row(), nf, &mut buf);
-                    seg.append(o.tiers[k], id, rows::agg_size(nf), &buf, now)?;
+                    if let Err(e) = seg.append(o.tiers[k], id, rows::agg_size(nf), &buf, now) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
                 }
                 o.accs[k].dirty_snap = false;
                 o.accs[k].dirty_tier = false;
+            }
+            if let Some(e) = first_err {
+                return Err(e);
             }
         }
     }
@@ -790,6 +815,68 @@ fn check_key(key: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn dir_bytes(dir: &Path) -> u64 {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    let mut sum = 0u64;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if let Ok(ft) = ent.file_type() {
+            if ft.is_dir() {
+                sum = sum.saturating_add(dir_bytes(&p));
+            } else if ft.is_file() {
+                if let Ok(m) = ent.metadata() {
+                    sum = sum.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    sum
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn default_fs_avail_bytes(dir: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Statvfs64 {
+        f_bsize: u64,
+        f_frsize: u64,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_favail: u64,
+        f_fsid: u64,
+        f_flag: u64,
+        f_namemax: u64,
+        _f_spare: [i32; 6],
+    }
+
+    extern "C" {
+        fn statvfs(path: *const std::os::raw::c_char, buf: *mut Statvfs64) -> std::os::raw::c_int;
+    }
+
+    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let mut st: Statvfs64 = std::mem::zeroed();
+        if statvfs(cpath.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        let frsize = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize };
+        Some(st.f_bavail.saturating_mul(frsize))
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+fn default_fs_avail_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
 pub struct Store {
     cfg: StoreCfg,
     dir: PathBuf,
@@ -806,6 +893,17 @@ pub struct Store {
     by_class: HashMap<String, usize>,
     /// 片段永久保留、且确实有片段文件的退役对象：到了删除期限也留着（§6.2）。
     kept: HashSet<u64>,
+    /// 近似磁盘占用字节与最近一次 statvfs 检查状态（OT-S01）。
+    free_space_fn: fn(&Path) -> Option<u64>,
+    disk_bytes: u64,
+    last_space_ts: u32,
+    free_space_ok: bool,
+    /// 本轮落盘前是否有块因 wbuf 满被丢弃（OT-S02：本轮 flush_all 必须报错拒绝推进 ACK）。
+    dropped_in_round: bool,
+    /// 时钟跳变防护：上一次正常 tick 时间、已收到的最大样本时间、待确认样本计数（OT-S04）。
+    last_tick_now: u32,
+    max_data_ts: u32,
+    clock_jump_samples_needed: u32,
 }
 
 impl Store {
@@ -816,7 +914,14 @@ impl Store {
         let seal_delay = cfg.max_skew.saturating_add(cfg.flush_interval.saturating_mul(2));
         let (specs, policies, by_class) = cfg.layout();
         let seg = SegStore::open(&dir.join("seg"), specs, seal_delay, now)?;
-        let events = EventLog::open(&dir.join("events"))?;
+        let events = EventLog::open_with_cap(&dir.join("events"), cfg.events_max_day_bytes)?;
+        let disk_bytes = dir_bytes(dir);
+        let free_space_fn: fn(&Path) -> Option<u64> = default_fs_avail_bytes;
+        let free_space_ok = if cfg.min_free_bytes > 0 {
+            free_space_fn(dir).map(|a| a >= cfg.min_free_bytes).unwrap_or(true)
+        } else {
+            true
+        };
         Ok(Store {
             cfg,
             dir: dir.to_path_buf(),
@@ -830,7 +935,99 @@ impl Store {
             policies,
             by_class,
             kept: HashSet::new(),
+            free_space_fn,
+            disk_bytes,
+            last_space_ts: now,
+            free_space_ok,
+            dropped_in_round: false,
+            last_tick_now: now,
+            max_data_ts: 0,
+            clock_jump_samples_needed: 0,
         })
+    }
+
+    /// 注入由服务端提供的文件系统可用空间探测函数（如 `libc::statvfs`，OT-S01）。
+    pub fn set_free_space_fn(&mut self, f: fn(&Path) -> Option<u64>, now: u32) {
+        self.free_space_fn = f;
+        self.last_space_ts = now;
+        if self.cfg.min_free_bytes > 0 {
+            self.free_space_ok = (self.free_space_fn)(&self.dir)
+                .map(|a| a >= self.cfg.min_free_bytes)
+                .unwrap_or(true);
+        } else {
+            self.free_space_ok = true;
+        }
+    }
+
+    pub fn set_seg_wbuf_caps(&mut self, per_log: usize, total: usize) {
+        self.seg.set_wbuf_caps(per_log, total);
+    }
+
+    fn check_free_space(&mut self, now: u32, force: bool) -> bool {
+        if self.cfg.min_free_bytes == 0 {
+            return true;
+        }
+        if force || now != self.last_space_ts || !self.free_space_ok {
+            self.last_space_ts = now;
+            self.free_space_ok = (self.free_space_fn)(&self.dir)
+                .map(|a| a >= self.cfg.min_free_bytes)
+                .unwrap_or(true);
+        }
+        self.free_space_ok
+    }
+
+    /// 检查 `max_disk_bytes` 与 `min_free_bytes`；超限时先主动淘汰最老的段窗口与历史事件日文件（OT-S01）。
+    /// 返回 `true` 表示当前空间充裕可写，`false` 表示淘汰后仍超限、应拒绝写入。
+    fn enforce_disk_budget(&mut self, now: u32, force_statvfs: bool) -> bool {
+        let mut over_max = self.cfg.max_disk_bytes > 0
+            && self.disk_bytes.saturating_add(self.seg.total_wbuf_bytes() as u64) > self.cfg.max_disk_bytes;
+        let mut low_free = !self.check_free_space(now, force_statvfs);
+        if !over_max && !low_free {
+            return true;
+        }
+        self.disk_bytes = dir_bytes(&self.dir);
+        over_max = self.cfg.max_disk_bytes > 0
+            && self.disk_bytes.saturating_add(self.seg.total_wbuf_bytes() as u64) > self.cfg.max_disk_bytes;
+        while over_max || low_free {
+            let mut freed = self.seg.evict_oldest_window();
+            if freed == 0 {
+                freed = self.events.evict_oldest_day(now / 86400).unwrap_or(0);
+            }
+            if freed == 0 {
+                break;
+            }
+            self.disk_bytes = dir_bytes(&self.dir);
+            over_max = self.cfg.max_disk_bytes > 0
+                && self.disk_bytes.saturating_add(self.seg.total_wbuf_bytes() as u64) > self.cfg.max_disk_bytes;
+            low_free = !self.check_free_space(now, true);
+        }
+        !over_max && !low_free
+    }
+
+    /// 达到 `max_objects` 时尝试清理最早的一个非永久保留退役对象腾槽位（OT-S01）。
+    fn purge_oldest_retired_for_cap(&mut self) -> bool {
+        let mut cand: Option<(u64, u32)> = None;
+        for m in self.reg.iter() {
+            if m.state == ObjState::Retired && !self.kept.contains(&m.id) {
+                let forever = self.policies[self.policy_of(&m.key)].burst_keep == 0;
+                if forever {
+                    let bpath = self.obj_path(m.id, "burst");
+                    if fs::metadata(&bpath).map(|md| md.len() > 0).unwrap_or(false) {
+                        continue;
+                    }
+                }
+                if cand.map(|c| m.state_since < c.1 || (m.state_since == c.1 && m.id < c.0)).unwrap_or(true) {
+                    cand = Some((m.id, m.state_since));
+                }
+            }
+        }
+        if let Some((id, _)) = cand {
+            let _ = fs::remove_file(self.obj_path(id, "burst"));
+            if self.reg.remove(id).is_ok() {
+                return true;
+            }
+        }
+        false
     }
 
     /// 这个键的对象用哪个策略。
@@ -1014,7 +1211,28 @@ impl Store {
                 }
                 return Ok(id);
             }
+            // 同键改指标集/间隔需新建对象并退役旧对象：先确认容量和磁盘预算再做状态变更（OT-S01）。
+            if !self.enforce_disk_budget(now, true) {
+                self.stats.io_errors += 1;
+                return Err(StoreError::Io(io::Error::other("disk budget or min_free_bytes exceeded")));
+            }
+            if self.cfg.max_objects > 0 && self.reg.len() >= self.cfg.max_objects && !self.purge_oldest_retired_for_cap() {
+                return Err(StoreError::Invalid(format!("max_objects ({}) reached", self.cfg.max_objects)));
+            }
             self.retire(id, now, "schema or interval changed")?;
+        } else {
+            if !self.enforce_disk_budget(now, true) {
+                self.stats.io_errors += 1;
+                return Err(StoreError::Io(io::Error::other("disk budget or min_free_bytes exceeded")));
+            }
+        }
+
+        if self.cfg.max_objects > 0 {
+            while self.reg.len() >= self.cfg.max_objects {
+                if !self.purge_oldest_retired_for_cap() {
+                    return Err(StoreError::Invalid(format!("max_objects ({}) reached", self.cfg.max_objects)));
+                }
+            }
         }
 
         let id = self.reg.alloc_id();
@@ -1034,6 +1252,7 @@ impl Store {
             last_data: 0,
         };
         self.reg.insert(meta)?;
+        self.disk_bytes = self.disk_bytes.saturating_add(128);
         self.ensure_loaded(id, now)?;
         Ok(id)
     }
@@ -1079,6 +1298,9 @@ impl Store {
         o.apply_schema(&meta.schema);
         recover(&self.seg, id, &mut o, &self.cfg, now)?;
         let last_ts = o.last_ts;
+        if last_ts > self.max_data_ts {
+            self.max_data_ts = last_ts;
+        }
         self.live.insert(id, o);
         if let Some(m) = self.reg.get_mut(id) {
             m.last_data = last_ts;
@@ -1100,6 +1322,9 @@ impl Store {
     }
 
     fn push_inner(&mut self, id: u64, ts_ms: i64, mask: u64, values: &[u64], now: u32) -> Result<(), PushError> {
+        if !self.enforce_disk_budget(now, false) {
+            return Err(PushError::Io(io::Error::other("disk budget or min_free_bytes exceeded")));
+        }
         if !self.live.contains_key(&id) {
             match self.reg.get(id) {
                 Some(m) if m.state != ObjState::Retired => {}
@@ -1267,6 +1492,15 @@ impl Store {
             }
         }
 
+        if ts > self.max_data_ts {
+            self.max_data_ts = ts;
+        }
+        if self.clock_jump_samples_needed > 0 && ts > self.last_tick_now.saturating_add(CLOCK_JUMP_THRESHOLD_SECS) {
+            self.clock_jump_samples_needed = self.clock_jump_samples_needed.saturating_sub(1);
+            if self.clock_jump_samples_needed == 0 {
+                self.last_tick_now = ts;
+            }
+        }
         if let Some(m) = self.reg.get_mut(id) {
             m.last_seen = now;
             m.last_data = ts;
@@ -1314,7 +1548,10 @@ impl Store {
                 Some(o) => o,
                 None => return Ok(()),
             };
-            flush_obj(&mut self.seg, id, o, FlushMode::Normal, now)?;
+            if let Err(e) = flush_obj(&mut self.seg, id, o, FlushMode::Normal, now) {
+                self.dropped_in_round = true;
+                return Err(e);
+            }
             let rows = read_raw(&self.seg, o.raw_tier, id, o.kinds.len(), b.t_start, t_end)?;
             let seg = Segment {
                 t_start: rows.first().map(|r| r.0).unwrap_or(b.t_start),
@@ -1362,6 +1599,10 @@ impl Store {
 
     /// 记一条底层推来的事件。`id` 为 `None` 表示不属于任何对象。
     pub fn event(&mut self, id: Option<u64>, ts_ms: i64, severity: u8, source: &str, code: &str, text: &str, now: u32) {
+        if !self.enforce_disk_budget(now, false) {
+            self.stats.io_errors += 1;
+            return;
+        }
         let ev = Event {
             ts_ms,
             obj: id.unwrap_or(0),
@@ -1372,6 +1613,8 @@ impl Store {
         };
         if self.events.append(&ev, now).is_err() {
             self.stats.io_errors += 1;
+        } else {
+            self.disk_bytes = self.disk_bytes.saturating_add(32 + text.len() as u64);
         }
         self.stats.events += 1;
     }
@@ -1389,7 +1632,10 @@ impl Store {
     /// 写完并从内存里卸掉。
     fn unload(&mut self, id: u64, now: u32) -> io::Result<()> {
         if let Some(mut o) = self.live.remove(&id) {
-            flush_obj(&mut self.seg, id, &mut o, FlushMode::Final, now)?;
+            if let Err(e) = flush_obj(&mut self.seg, id, &mut o, FlushMode::Final, now) {
+                self.dropped_in_round = true;
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1413,7 +1659,42 @@ impl Store {
     }
 
     /// 周期性维护（建议每几秒一次）：判失联、退役、删除过期对象、清理过期事件文件。
+    /// 防护未校准时钟突变（OT-S04）：若单次 tick 墙上时钟前跳超过 1 小时且尚无新纪元的持续样本支撑，暂缓过期删除。
     pub fn tick(&mut self, now: u32) {
+        if now < self.last_tick_now {
+            eprintln!(
+                "[{}] warning: wall-clock stepped backward ({} -> {}); skipping retention tick",
+                now, self.last_tick_now, now
+            );
+            return;
+        }
+        if self.clock_jump_samples_needed > 0 {
+            if now <= self.last_tick_now.saturating_add(CLOCK_JUMP_THRESHOLD_SECS) {
+                self.clock_jump_samples_needed = 0;
+            } else if self.max_data_ts.saturating_add(CLOCK_JUMP_THRESHOLD_SECS) >= now {
+                self.clock_jump_samples_needed = 0;
+                self.last_tick_now = now;
+            } else {
+                let _ = self.enforce_disk_budget(now, true);
+                return;
+            }
+        } else if now.saturating_sub(self.last_tick_now) > CLOCK_JUMP_THRESHOLD_SECS
+            && self.max_data_ts.saturating_add(CLOCK_JUMP_THRESHOLD_SECS) < now
+        {
+            eprintln!(
+                "[{}] warning: uncalibrated wall-clock jump +{}s ({} -> {}) without data; holding retention expiry until {} sustained samples",
+                now,
+                now.saturating_sub(self.last_tick_now),
+                self.last_tick_now,
+                now,
+                CLOCK_JUMP_SUSTAINED_SAMPLES
+            );
+            self.clock_jump_samples_needed = CLOCK_JUMP_SUSTAINED_SAMPLES;
+            let _ = self.enforce_disk_budget(now, true);
+            return;
+        }
+        self.last_tick_now = now;
+
         let mut stale = Vec::new();
         let mut retire = Vec::new();
         let mut purge = Vec::new();
@@ -1465,7 +1746,7 @@ impl Store {
                 self.stats.io_errors += 1;
             }
         }
-        // 段存储：删过期窗口。封存另走 next_seal / finish_seal（服务端放在后台线程做）。
+        // 段存储：删过期窗口，并执行磁盘预算/剩余空间检查（OT-S01）。
         self.seg.expire(now);
         if now.saturating_sub(self.last_gc) >= 3600 {
             self.last_gc = now;
@@ -1473,13 +1754,23 @@ impl Store {
                 self.stats.io_errors += 1;
             }
         }
+        self.disk_bytes = dir_bytes(&self.dir);
+        let _ = self.enforce_disk_budget(now, true);
     }
 
     /// 把所有已加载对象的待写数据写进文件，并刷事件日志。不做 `syncfs`。
-    /// 有写失败就返回错误（数据留在内存里，下次再写）。`now` 是当前时间。
+    /// 有写失败或超限丢块就返回错误（阻止服务端推进持久 ACK，OT-S01 / OT-S02）。`now` 是当前时间。
     pub fn flush_all(&mut self, final_rows: bool, now: u32) -> io::Result<()> {
-        let every = self.cfg.partial_every;
         let mut first_err: Option<io::Error> = None;
+        if std::mem::take(&mut self.dropped_in_round) {
+            first_err = Some(io::Error::other("blocks dropped in current flush cycle"));
+        }
+        if !self.enforce_disk_budget(now, true) {
+            self.stats.flush_errors += 1;
+            self.stats.io_errors += 1;
+            return Err(io::Error::other("disk budget or min_free_bytes exceeded"));
+        }
+        let every = self.cfg.partial_every;
         for (id, o) in self.live.iter_mut() {
             if !final_rows && !o.has_unwritten() {
                 continue;
@@ -1494,6 +1785,7 @@ impl Store {
             };
             if let Err(e) = flush_obj(&mut self.seg, *id, o, mode, now) {
                 self.stats.flush_errors += 1;
+                self.stats.io_errors += 1;
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -1501,15 +1793,19 @@ impl Store {
         }
         if let Err(e) = self.seg.flush_writes() {
             self.stats.flush_errors += 1;
+            self.stats.io_errors += 1;
             if first_err.is_none() {
                 first_err = Some(e);
             }
         }
         if let Err(e) = self.events.flush() {
+            self.stats.io_errors += 1;
             if first_err.is_none() {
                 first_err = Some(e);
             }
         }
+        self.disk_bytes = dir_bytes(&self.dir);
+        let _ = self.enforce_disk_budget(now, false);
         self.stats.flushes += 1;
         match first_err {
             Some(e) => Err(e),
@@ -1602,7 +1898,11 @@ impl Store {
         // 在线对象先把待写的行追加进段存储（只进写缓冲），读路径就只有段存储一种；
         // 聚合层正在累积的桶直接从内存里补上。
         if let Some(o) = self.live.get_mut(&id) {
-            flush_obj(&mut self.seg, id, o, FlushMode::Normal, now)?;
+            if let Err(e) = flush_obj(&mut self.seg, id, o, FlushMode::Normal, now) {
+                self.stats.io_errors += 1;
+                self.dropped_in_round = true;
+                return Err(StoreError::Io(e));
+            }
         }
         let (plan, open) = if tier == 0 {
             (self.seg.plan_read(raw_seg, id, Some(rows::raw_size(nf)), from, to)?, None)

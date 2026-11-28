@@ -45,7 +45,8 @@ pub const USAGE: &str = "\
   query_threads(2)
   raw_span(7200) tiers(60:1440,300:2016,3600:2160,86400:730) seg_rows(32)
   flush_interval(120) partial_every(10) max_skew(120) min_ttl(30) startup_grace(120)
-  retire_after(86400) purge_after(2592000) events_keep_days(90)
+  retire_after(86400) purge_after(2592000) events_keep_days(90) events_max_day_bytes(67108864)
+  max_objects(50000) max_disk_bytes(8589934592) min_free_bytes(1073741824)
   burst(on) burst_k(8) burst_window(60) burst_rel_floor(0.02) burst_quiet(6) burst_pre(12) burst_max_len(360)
   burst_file_max(262144) burst_keep_days(365) burst_half_life_days(30)
     burst_file_max=0 不设上限；burst_keep_days=0 永久保留（有片段的对象退役后也不删）
@@ -107,6 +108,10 @@ impl Config {
             "retire_after" => s.retire_after = num(key, v)?,
             "purge_after" => s.purge_after = num(key, v)?,
             "events_keep_days" => s.events_keep_days = num(key, v)?,
+            "events_max_day_bytes" => s.events_max_day_bytes = num(key, v)?,
+            "max_objects" => s.max_objects = num(key, v)?,
+            "max_disk_bytes" => s.max_disk_bytes = num(key, v)?,
+            "min_free_bytes" => s.min_free_bytes = num(key, v)?,
             "burst" => {
                 s.burst_enabled = match v {
                     "on" | "1" | "true" | "yes" => true,

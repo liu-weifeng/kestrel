@@ -36,6 +36,7 @@ FLAG_NO_BURST = 1
 
 _T_HELLO, _T_SCHEMA, _T_OBJECT, _T_DATA, _T_EVENT, _T_GONE, _T_PING = 1, 2, 3, 4, 5, 6, 7
 _T_WELCOME, _T_ACK, _T_PONG, _T_ERROR = 0x81, 0x84, 0x87, 0x8E
+_ERR_UNKNOWN_OBJECT = 4
 
 _ROWS_PER_FRAME = 1000
 _MAX_FRAME = 1 << 20
@@ -92,11 +93,12 @@ def aligned_now_ms(interval):
 class Object(object):
     """一个已注册对象的句柄。"""
 
-    def __init__(self, client, oid, interval, kinds):
+    def __init__(self, client, oid, interval, kinds, gen=0):
         self._c = client
         self.oid = oid
         self.interval = interval
         self._kinds = kinds
+        self._gen = gen
 
     def push(self, values, ts_ms=None):
         """推一行。values 按指标集的字段顺序，None 表示这次没有这个字段。
@@ -117,14 +119,14 @@ class Object(object):
                 parts.append(struct.pack("<Q", max(0, int(v)) & 0xFFFFFFFFFFFFFFFF))
             mask |= 1 << i
         row = struct.pack("<IqQ", self.oid, int(ts_ms), mask) + b"".join(parts)
-        self._c._push_row(row)
+        self._c._push_row(row, self.oid, self._gen)
 
     def event(self, severity, code, text=""):
-        self._c._push_event(self.oid, severity, code, text)
+        self._c._push_event(self.oid, severity, code, text, self._gen)
 
     def gone(self):
         """注销这个对象（服务端立即把它退役）。之前推的数据会先发出去。"""
-        self._c._gone(self.oid)
+        self._c._gone(self.oid, self._gen)
 
 
 class Client(object):
@@ -146,7 +148,8 @@ class Client(object):
 
         self._cv = threading.Condition()
         self._schemas = []            # [(name, [Field])]
-        self._objects = []            # [dict(key, sid, interval, ttl, attrs, alive)]
+        self._objects = []            # [dict(key, sid, interval, ttl, attrs, alive, gen)]
+        self._next_obj_gen = 1
         self._ctrl = bytearray()      # 本次连接上还没发的声明帧
         self._rows = []               # 还没封进帧的行
         self._queue = collections.deque()   # 已封好、等确认的帧：(序号, 字节)
@@ -184,27 +187,44 @@ class Client(object):
             return sid
 
     def object(self, key, schema, interval=10, attrs=None, ttl=0):
-        """注册一个对象，返回句柄。同一个键再注册一次会更新属性。"""
+        """注册一个对象，返回句柄。同一个键再注册一次会更新属性；已注销且 GONE 已刷出的空槽自动复用（OT-S08）。"""
         interval = max(1, int(interval))
         attrs = [(str(k), str(v)) for k, v in sorted((attrs or {}).items())]
         with self._cv:
             if not 1 <= schema <= len(self._schemas):
                 raise ValueError("unknown schema id")
             kinds = [f.kind for f in self._schemas[schema - 1][1]]
-            decl = dict(key=key, sid=schema, interval=interval, ttl=int(ttl), attrs=attrs, alive=True)
             oid = None
+            gen = None
             for i, o in enumerate(self._objects):
                 if o["alive"] and o["key"] == key and o["sid"] == schema:
                     oid = i
-                    self._objects[i] = decl
+                    gen = o["gen"]
+                    self._objects[i] = dict(
+                        key=key, sid=schema, interval=interval, ttl=int(ttl),
+                        attrs=attrs, alive=True, gen=gen
+                    )
                     break
             if oid is None:
-                self._objects.append(decl)
-                oid = len(self._objects) - 1
+                gen = self._next_obj_gen
+                self._next_obj_gen += 1
+                decl = dict(
+                    key=key, sid=schema, interval=interval, ttl=int(ttl),
+                    attrs=attrs, alive=True, gen=gen
+                )
+                pending_gone = set(g_oid for g_oid, _ in self._gones)
+                for i, o in enumerate(self._objects):
+                    if not o["alive"] and i not in pending_gone:
+                        oid = i
+                        self._objects[i] = decl
+                        break
+                if oid is None:
+                    self._objects.append(decl)
+                    oid = len(self._objects) - 1
             if self._connected:
                 self._ctrl += self._object_frame(oid)
                 self._cv.notify_all()
-        return Object(self, oid, interval, kinds)
+        return Object(self, oid, interval, kinds, gen)
 
     def event(self, severity, code, text=""):
         """推一条不属于任何对象的事件。"""
@@ -292,15 +312,27 @@ class Client(object):
 
     # ---- 内部：自己取锁 ----
 
-    def _push_row(self, row):
+    def _push_row(self, row, oid=None, gen=None):
         with self._cv:
+            if oid is not None and gen is not None:
+                if not (0 <= oid < len(self._objects)):
+                    return
+                o = self._objects[oid]
+                if not o["alive"] or o.get("gen") != gen:
+                    return
             self._rows.append(row)
             if len(self._rows) >= _ROWS_PER_FRAME:
                 self._seal()
             self._cv.notify_all()
 
-    def _push_event(self, oid, severity, code, text):
+    def _push_event(self, oid, severity, code, text, gen=None):
         with self._cv:
+            if oid != OID_NONE and gen is not None:
+                if not (0 <= oid < len(self._objects)):
+                    return
+                o = self._objects[oid]
+                if not o["alive"] or o.get("gen") != gen:
+                    return
             # 先把攒着的行封帧，保持事件与数据的先后顺序。
             self._seal()
             seq = self._next_seq
@@ -310,10 +342,12 @@ class Client(object):
             self._enqueue(seq, _frame(_T_EVENT, payload))
             self._cv.notify_all()
 
-    def _gone(self, oid):
+    def _gone(self, oid, gen=None):
         with self._cv:
+            if not (0 <= oid < len(self._objects)):
+                return
             o = self._objects[oid]
-            if not o["alive"]:
+            if not o["alive"] or (gen is not None and o.get("gen") != gen):
                 return
             self._seal()
             o["alive"] = False
@@ -451,18 +485,21 @@ class Client(object):
                     if seq > sent_upto:
                         out += data
                         sent_upto = seq
-                # 注销要排在该对象最后一批数据之后。
-                keep = []
-                for oid, barrier in self._gones:
+                # 注销要排在该对象最后一批数据之后；发送成功后再从 _gones 移除以供槽位安全复用。
+                sent_gones = []
+                for item in self._gones:
+                    oid, barrier = item
                     if barrier <= sent_upto:
                         out += _frame(_T_GONE, struct.pack("<I", oid))
-                    else:
-                        keep.append((oid, barrier))
-                self._gones = keep
+                        sent_gones.append(item)
                 stop = self._stop
             if out:
                 sock.settimeout(10.0)
                 sock.sendall(bytes(out))
+                if sent_gones:
+                    with self._cv:
+                        done_set = set(sent_gones)
+                        self._gones = [it for it in self._gones if it not in done_set]
                 sock.settimeout(0.02)
                 last_tx = time.time()
             elif time.time() - last_tx > _PING_EVERY:
@@ -472,6 +509,7 @@ class Client(object):
                 return True
 
             if self._recv(sock, rbuf):
+                reregistered = set()
                 while True:
                     fr = self._next_frame(rbuf)
                     if fr is None:
@@ -488,3 +526,12 @@ class Client(object):
                         with self._cv:
                             self.server_errors += 1
                             self.last_error = "server error %d (ref %d): %s" % (code, ref, msg)
+                            if (code == _ERR_UNKNOWN_OBJECT
+                                    and ref not in reregistered
+                                    and 0 <= ref < len(self._objects)
+                                    and self._objects[ref]["alive"]):
+                                o = self._objects[ref]
+                                self._ctrl += self._schema_frame(o["sid"])
+                                self._ctrl += self._object_frame(ref)
+                                reregistered.add(ref)
+                                self._cv.notify_all()

@@ -21,6 +21,103 @@ rm -rf "$DATA"; mkdir -p "$DATA"
 
 ok()   { echo "  ok   $*"; }
 bad()  { echo "  FAIL $*"; FAILS=$((FAILS + 1)); }
+
+echo "== 单测：UNKNOWN_OBJECT (code=4) 同连接自动重注册 & GONE 槽位复用 (OT-S08)"
+if SDK_DIR="$PWD/sdk/python" python3 - <<'UNIT_PY'
+import os, socket, struct, sys, threading, time
+sys.path.insert(0, os.environ["SDK_DIR"])
+import kestrel
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(("127.0.0.1", 0))
+srv.listen(1)
+port = srv.getsockname()[1]
+
+events = []
+done_ev = threading.Event()
+
+def mock_server():
+    conn, _ = srv.accept()
+    conn.settimeout(5.0)
+    rbuf = bytearray()
+    def next_fr():
+        while True:
+            if len(rbuf) >= 4:
+                (n,) = struct.unpack_from("<I", rbuf, 0)
+                if len(rbuf) >= 4 + n:
+                    ty = rbuf[4]
+                    pl = bytes(rbuf[5:4 + n])
+                    del rbuf[:4 + n]
+                    return ty, pl
+            chunk = conn.recv(4096)
+            if not chunk:
+                return None, None
+            rbuf.extend(chunk)
+
+    ty, _ = next_fr()
+    assert ty == 1, f"expected HELLO, got {ty}"
+    # Send WELCOME
+    welcome = struct.pack("<HqQ", 1, int(time.time() * 1000), 0)
+    conn.sendall(struct.pack("<IB", len(welcome) + 1, 0x81) + welcome)
+
+    sent_unknown = False
+    while True:
+        ty, pl = next_fr()
+        if ty is None:
+            break
+        events.append((ty, pl))
+        if ty == 4 and not sent_unknown:
+            sent_unknown = True
+            # Reply ERROR code=4 (UNKNOWN_OBJECT), ref=0 on the SAME connection
+            msg = b"retired"
+            err_pl = struct.pack("<HIH", 4, 0, len(msg)) + msg
+            conn.sendall(struct.pack("<IB", len(err_pl) + 1, 0x8E) + err_pl)
+        elif ty == 3 and sent_unknown:
+            # Saw automatic OBJECT re-registration on the same connection!
+            oid, sid = struct.unpack_from("<IH", pl, 0)
+            if oid == 0 and sid == 1:
+                done_ev.set()
+        elif ty == 6:
+            # Saw GONE frame
+            pass
+    conn.close()
+
+t = threading.Thread(target=mock_server, daemon=True)
+t.start()
+
+c = kestrel.Client(f"127.0.0.1:{port}", source="unit-test")
+sid = c.schema("vm.u", [kestrel.gauge("cpu", "%")])
+o1 = c.object("vm/one", sid, interval=1)
+assert o1.oid == 0
+time.sleep(0.15)
+o1.push([42.0])
+assert done_ev.wait(3.0), f"timed out waiting for UNKNOWN_OBJECT auto-re-registration; frames={ [x[0] for x in events] }"
+
+# Verify SCHEMA(2) + OBJECT(3) were sent AFTER DATA(4) on the same connection
+tys = [x[0] for x in events]
+data_idx = tys.index(4)
+after = tys[data_idx + 1:]
+assert 2 in after and 3 in after, f"expected SCHEMA+OBJECT after UNKNOWN_OBJECT, got {tys}"
+
+# Verify dead-slot reuse after GONE is flushed
+o1.gone()
+deadline = time.time() + 2.0
+while time.time() < deadline:
+    if any(x[0] == 6 for x in events):
+        break
+    time.sleep(0.02)
+time.sleep(0.05)
+o2 = c.object("vm/two", sid, interval=1)
+assert o2.oid == 0, f"expected dead slot 0 to be reused after GONE flush, got oid={o2.oid}"
+assert len(c._objects) == 1, f"expected _objects len 1, got {len(c._objects)}"
+c.close()
+srv.close()
+UNIT_PY
+then
+    ok "UNKNOWN_OBJECT 同连接自动重注册 & GONE 槽位复用通过"
+else
+    bad "UNKNOWN_OBJECT 单测失败"
+fi
 # check 描述 URL 'python 表达式（变量 j 是返回的 JSON）'
 check() {
     local out

@@ -153,6 +153,10 @@ static int put_str(buf_t *b, const char *s)
     size_t n = s ? strlen(s) : 0;
     if (n > 0xFFFF) {
         n = 0xFFFF;
+        /* OT-S27: 在 UTF-8 字符边界处截断，避免切碎多字节字符导致服务端判 BAD_UTF8 断连。 */
+        while (n > 0 && (((unsigned char)s[n]) & 0xC0) == 0x80) {
+            n--;
+        }
     }
     if (put_le(b, n, 2) < 0) {
         return -1;

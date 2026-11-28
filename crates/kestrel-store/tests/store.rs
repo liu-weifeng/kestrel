@@ -510,3 +510,78 @@ fn bursts_kept_forever_survive_object_purge() {
     assert_eq!(s.objects().count(), 1);
     assert_eq!(s.query_bursts(k, 0, u32::MAX).unwrap().len(), 1);
 }
+
+#[test]
+fn enforces_max_objects_disk_budget_and_min_free_bytes() {
+    // 1) max_objects cap + retired slot reclamation
+    let dir = tmpdir("caps-obj");
+    let mut cfg = StoreCfg::default();
+    cfg.max_objects = 3;
+    cfg.min_free_bytes = 0;
+    let mut s = Store::open(&dir, cfg, T0).unwrap();
+    let id1 = reg(&mut s, "vm/1", T0);
+    let _id2 = reg(&mut s, "vm/2", T0);
+    let _id3 = reg(&mut s, "vm/3", T0);
+    // 第 4 个在活跃对象已满时被干净拒绝
+    assert!(s.register("vm/4", &schema(), 10, 0, &[], "test", "n1", T0).is_err());
+    // 同键同指标集幂等重注册仍允许
+    assert_eq!(reg(&mut s, "vm/1", T0 + 5), id1);
+    // vm/1 注销退役后，新对象可淘汰退役槽位而总对象数绝不超过 3
+    s.gone(id1, T0 + 10).unwrap();
+    let _id4 = reg(&mut s, "vm/4", T0 + 10);
+    assert!(s.objects().count() <= 3);
+
+    // 2) max_disk_bytes 触发最老段窗口主动淘汰并将目录占用压回预算内
+    let dir2 = tmpdir("caps-disk");
+    let mut cfg2 = StoreCfg::default();
+    cfg2.min_free_bytes = 0;
+    cfg2.max_disk_bytes = 2048; // 紧凑预算：每个 900s 窗口写 25 行（约 728 B），跨多窗口后主动淘汰最老窗口
+    let mut s2 = Store::open(&dir2, cfg2, T0).unwrap();
+    let id = reg(&mut s2, "vm/disk", T0);
+    for w in 0..6u32 {
+        let base = T0 + w * 1000;
+        for j in 0..25u32 {
+            let _ = push(&mut s2, id, base + j * 10, (w * 100 + j) as f64, 0, 1);
+        }
+        let _ = s2.flush_all(false, base + 250);
+        s2.tick(base + 250);
+    }
+    assert!(s2.seg_stats().windows_expired > 0, "expected proactive window eviction under tight max_disk_bytes");
+
+    // 3) min_free_bytes (statvfs) 超限时干净拒绝新注册与写入，不 panic
+    let dir3 = tmpdir("caps-free");
+    let mut cfg3 = StoreCfg::default();
+    cfg3.min_free_bytes = u64::MAX;
+    let mut s3 = Store::open(&dir3, cfg3, T0).unwrap();
+    assert!(s3.register("vm/blocked", &schema(), 10, 0, &[], "test", "n1", T0).is_err());
+    assert!(s3.stats().io_errors > 0);
+}
+
+#[test]
+fn clock_jump_guard_protects_historical_data_until_sustained_samples() {
+    let dir = tmpdir("clock-jump");
+    let mut cfg = StoreCfg::default();
+    cfg.startup_grace = 0;
+    cfg.min_free_bytes = 0;
+    let mut s = Store::open(&dir, cfg, T0).unwrap();
+    let id = reg(&mut s, "vm/clock", T0);
+    for i in 0..6u32 {
+        push(&mut s, id, T0 + 10 * i, i as f64, 0, 1).unwrap();
+    }
+    s.flush_all(false, T0 + 50).unwrap();
+
+    // 模拟未校准时钟突跳 +30 天且没有任何该时间戳的数据：不得误删窗口或判对象失联/退役！
+    let bogus = T0 + 30 * 86400;
+    s.tick(bogus);
+    s.tick(bogus + 5);
+    assert_eq!(s.object(id).unwrap().state, ObjState::Live);
+    assert_eq!(s.seg_stats().windows_expired, 0);
+    let raw = s.query_series(id, &["cpu".to_string()], T0, T0 + 60, 600, Some(0), T0 + 60).unwrap();
+    assert_eq!(raw.t.len(), 6);
+
+    // 时钟校准回正常时间后继续工作，历史毫发无损
+    s.tick(T0 + 60);
+    let raw2 = s.query_series(id, &["cpu".to_string()], T0, T0 + 60, 600, Some(0), T0 + 60).unwrap();
+    assert_eq!(raw2.t.len(), 6);
+}
+

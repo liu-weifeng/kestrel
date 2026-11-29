@@ -1,12 +1,6 @@
 /*
- * kestrel C SDK 实现（设计 §3、§10）。说明见 kestrel.h。
- *
- * 两条待发的字节流：
- *   ctrl  本次连接上的控制帧（HELLO、指标集与对象的声明、PING），连接断了就清空，
- *         重连后重新生成；
- *   q     等确认的帧（DATA、EVENT，以及排在它们后面的 GONE），跨连接保留，
- *         收到 ACK 才从头部丢掉，重连后从头重发。
- * 两条流在帧边界上交替：q 发到一半时不会插入 ctrl。
+ * kestrel C SDK 实现（设计 §3、§10；OT-S27 批量多行 DATA 帧 + 可配置失联时限 + 同连接重注册 + 槽位复用）。
+ * 说明见 kestrel.h。
  */
 #define _GNU_SOURCE
 #include "kestrel.h"
@@ -28,6 +22,8 @@
 #define KST_MAGIC 0x4C54534Bu
 #define KST_PROTO_VERSION 1
 #define KST_MAX_FRAME (1u << 20)
+#define KST_DEFAULT_BATCH_ROWS 1000u
+#define KST_ERR_UNKNOWN_OBJECT 4u
 
 enum { T_HELLO = 1, T_SCHEMA = 2, T_OBJECT = 3, T_DATA = 4, T_EVENT = 5, T_GONE = 6, T_PING = 7,
        T_WELCOME = 0x81, T_ACK = 0x84, T_PONG = 0x87, T_ERROR = 0x8E };
@@ -42,17 +38,18 @@ typedef struct {
 struct schema_decl {
     char *name;
     int nfields;
-    kst_field *fields; /* name / unit 是自己的拷贝 */
+    kst_field *fields;
 };
 
 struct object_decl {
     char *key;
     int sid;
     unsigned interval;
-    char **attrs; /* 2 * nattrs 个字符串 */
+    unsigned stale_after;
+    char **attrs;
     int nattrs;
     int alive;
-    int gone_pending; /* GONE 帧还在 q 里 */
+    int gone_pending;
 };
 
 struct kst_client {
@@ -61,6 +58,8 @@ struct kst_client {
     char hostname[256];
     uint64_t session;
     uint32_t max_buffer;
+    unsigned default_stale_after;
+    uint16_t batch_max_rows;
 
     int fd, state;
     int64_t next_try_ms, backoff_ms, last_tx_ms, connect_started_ms;
@@ -72,15 +71,29 @@ struct kst_client {
 
     buf_t ctrl;
     uint32_t ctrl_sent;
+    buf_t row_buf;
+    uint16_t row_count;
     buf_t q;
-    uint32_t q_sent;    /* q 里已经写到当前连接上的字节数 */
-    uint32_t q_cur_end; /* 正在发的这一段的结尾；q_sent == q_cur_end 时处在帧边界 */
+    uint32_t q_sent;
+    uint32_t q_cur_end;
     buf_t rbuf, tmp;
 
     uint64_t next_seq, acked, dropped, server_errors;
 };
 
 /* ---------- 小工具 ---------- */
+
+static void kst_close_fd(int *fdp)
+{
+    if (!fdp || *fdp < 0) {
+        return;
+    }
+    int fd = *fdp;
+    *fdp = -1;
+    if (close(fd) != 0 && errno != EINTR) {
+        fprintf(stderr, "kestrel-c-sdk: close(fd=%d) failed: %s\n", fd, strerror(errno));
+    }
+}
 
 static int64_t mono_ms(void)
 {
@@ -173,7 +186,6 @@ static uint64_t rd_le(const uint8_t *p, int nbytes)
     return v;
 }
 
-/* 开始一帧：留出长度位，写类型。返回这一帧的起始偏移，出错返回 UINT32_MAX。 */
 static uint32_t frame_begin(buf_t *b, uint8_t type)
 {
     uint32_t start = b->len;
@@ -192,6 +204,19 @@ static void frame_end(buf_t *b, uint32_t start)
     }
 }
 
+static void free_object_decl(struct object_decl *o)
+{
+    if (!o) {
+        return;
+    }
+    for (int k = 0; k < 2 * o->nattrs; k++) {
+        free(o->attrs[k]);
+    }
+    free(o->attrs);
+    free(o->key);
+    memset(o, 0, sizeof(*o));
+}
+
 /* ---------- 声明帧 ---------- */
 
 static int enc_schema(buf_t *b, int sid, const struct schema_decl *s)
@@ -200,7 +225,6 @@ static int enc_schema(buf_t *b, int sid, const struct schema_decl *s)
     if (st == UINT32_MAX) {
         return -1;
     }
-    /* 注意：每个 put 单独成句。写成 a | b | c 的话各操作数的求值顺序没有保证。 */
     int r = put_le(b, (uint64_t)sid, 2);
     r |= put_str(b, s->name);
     r |= put_le(b, (uint64_t)s->nfields, 2);
@@ -230,7 +254,7 @@ static int enc_object(buf_t *b, int oid, const struct object_decl *o)
     r |= put_le(b, (uint64_t)o->sid, 2);
     r |= put_str(b, o->key);
     r |= put_le(b, o->interval, 4);
-    r |= put_le(b, 0, 4); /* 失联时限：0 = 用服务端默认 */
+    r |= put_le(b, o->stale_after, 4); /* OT-S27：传递可配置失联时限（0 = 服务端默认） */
     r |= put_le(b, (uint64_t)o->nattrs, 2);
     for (int i = 0; i < 2 * o->nattrs; i++) {
         r |= put_str(b, o->attrs[i]);
@@ -243,9 +267,8 @@ static int enc_object(buf_t *b, int oid, const struct object_decl *o)
     return 0;
 }
 
-/* ---------- 等确认的队列 ---------- */
+/* ---------- 等确认的队列与批量行封帧 ---------- */
 
-/* 从 q 的头部丢掉 n 个字节（必须落在帧边界上）。 */
 static void q_drop_front(kst_client *c, uint32_t n)
 {
     memmove(c->q.p, c->q.p + n, c->q.len - n);
@@ -264,7 +287,6 @@ static void q_note_dropped(kst_client *c, const uint8_t *frame)
     }
 }
 
-/* 服务端确认了不大于 seq 的帧：从头部丢掉它们，以及夹在其间已发完的 GONE。 */
 static void q_ack(kst_client *c, uint64_t seq)
 {
     uint32_t off = 0;
@@ -289,14 +311,13 @@ static void q_ack(kst_client *c, uint64_t seq)
     }
 }
 
-/* 把 tmp 里的一帧追加到 q。超过缓冲上限时丢最旧的帧；丢不了就丢这一帧。 */
 static int q_append_tmp(kst_client *c)
 {
     uint32_t flen = c->tmp.len;
     while (c->q.len > 0 && c->q.len + flen > c->max_buffer) {
         uint32_t first = (uint32_t)rd_le(c->q.p, 4) + 4;
         if (c->q_sent > 0 && c->q_sent < first) {
-            break; /* 第一帧正发到一半，不能丢 */
+            break;
         }
         q_note_dropped(c, c->q.p);
         q_drop_front(c, first);
@@ -309,14 +330,37 @@ static int q_append_tmp(kst_client *c)
     return put_bytes(&c->q, c->tmp.p, flen);
 }
 
+/* OT-S27：将 row_buf 里累积的多行一次性封为一帧 T_DATA 入队。 */
+static int seal_rows(kst_client *c)
+{
+    if (!c || c->row_count == 0) {
+        return 0;
+    }
+    buf_t *b = &c->tmp;
+    b->len = 0;
+    uint32_t st = frame_begin(b, T_DATA);
+    if (st == UINT32_MAX) {
+        return -1;
+    }
+    int r = put_le(b, c->next_seq, 8);
+    r |= put_le(b, c->row_count, 2);
+    r |= put_bytes(b, c->row_buf.p, c->row_buf.len);
+    if (r < 0) {
+        b->len = 0;
+        return -1;
+    }
+    frame_end(b, st);
+    c->next_seq++;
+    c->row_buf.len = 0;
+    c->row_count = 0;
+    return q_append_tmp(c);
+}
+
 /* ---------- 连接 ---------- */
 
 static void conn_fail(kst_client *c, int64_t now)
 {
-    if (c->fd >= 0) {
-        close(c->fd);
-        c->fd = -1;
-    }
+    kst_close_fd(&c->fd);
     c->state = ST_IDLE;
     c->ctrl.len = 0;
     c->ctrl_sent = 0;
@@ -344,11 +388,11 @@ static int start_connect(kst_client *c, int64_t now)
         return -1;
     }
     int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     int rc = connect(fd, res->ai_addr, res->ai_addrlen);
     freeaddrinfo(res);
     if (rc < 0 && errno != EINPROGRESS) {
-        close(fd);
+        kst_close_fd(&fd);
         return -1;
     }
     c->fd = fd;
@@ -377,7 +421,6 @@ static int queue_hello(kst_client *c)
     return 0;
 }
 
-/* 发一段。返回 1 = 全发完，0 = 套接字满了，-1 = 出错。 */
 static int send_some(kst_client *c, const uint8_t *p, uint32_t len, uint32_t *sent, int64_t now)
 {
     while (*sent < len) {
@@ -399,6 +442,9 @@ static int send_some(kst_client *c, const uint8_t *p, uint32_t len, uint32_t *se
 
 static int do_write(kst_client *c, int64_t now)
 {
+    if (c->state == ST_READY && c->row_count > 0) {
+        (void)seal_rows(c);
+    }
     for (;;) {
         if (c->q_sent == c->q_cur_end && c->ctrl_sent < c->ctrl.len) {
             int r = send_some(c, c->ctrl.p, c->ctrl.len, &c->ctrl_sent, now);
@@ -416,7 +462,7 @@ static int do_write(kst_client *c, int64_t now)
             if (c->q_sent >= c->q.len) {
                 return 0;
             }
-            c->q_cur_end = c->q.len; /* q 里总是整帧，所以结尾一定在帧边界上 */
+            c->q_cur_end = c->q.len;
         }
         int r = send_some(c, c->q.p, c->q_cur_end, &c->q_sent, now);
         if (r <= 0) {
@@ -444,6 +490,23 @@ static int on_welcome(kst_client *c, const uint8_t *payload, uint32_t len)
     c->state = ST_READY;
     c->backoff_ms = 1000;
     return 0;
+}
+
+static void on_error_frame(kst_client *c, const uint8_t *payload, uint32_t plen)
+{
+    c->server_errors++;
+    if (plen < 6) {
+        return;
+    }
+    uint16_t code = (uint16_t)rd_le(payload, 2);
+    uint32_t ref_oid = (uint32_t)rd_le(payload + 2, 4);
+    if (code == KST_ERR_UNKNOWN_OBJECT && ref_oid < (uint32_t)c->nobjects && c->objects[ref_oid].alive) {
+        int sid = c->objects[ref_oid].sid;
+        if (sid >= 1 && sid <= c->nschemas) {
+            (void)enc_schema(&c->ctrl, sid, &c->schemas[sid - 1]);
+        }
+        (void)enc_object(&c->ctrl, (int)ref_oid, &c->objects[ref_oid]);
+    }
 }
 
 static int do_read(kst_client *c)
@@ -490,7 +553,7 @@ static int do_read(kst_client *c)
         } else if (type == T_ACK && plen >= 8) {
             q_ack(c, rd_le(payload, 8));
         } else if (type == T_ERROR) {
-            c->server_errors++;
+            on_error_frame(c, payload, plen);
         }
     }
     if (off > 0) {
@@ -526,6 +589,8 @@ kst_client *kst_open(const char *host, int port, const char *source, const char 
     c->session = ((uint64_t)real_ms() * 1000003u) ^ ((uint64_t)getpid() << 40) ^ (uint64_t)(uintptr_t)c;
     c->session |= 1;
     c->max_buffer = 4u << 20;
+    c->default_stale_after = 0;
+    c->batch_max_rows = KST_DEFAULT_BATCH_ROWS;
     c->fd = -1;
     c->state = ST_IDLE;
     c->backoff_ms = 1000;
@@ -535,7 +600,36 @@ kst_client *kst_open(const char *host, int port, const char *source, const char 
 
 void kst_set_max_buffer(kst_client *c, uint32_t bytes)
 {
+    if (!c) {
+        return;
+    }
     c->max_buffer = bytes < 65536 ? 65536 : bytes;
+}
+
+void kst_set_default_stale_after(kst_client *c, unsigned stale_after_sec)
+{
+    if (!c) {
+        return;
+    }
+    c->default_stale_after = stale_after_sec;
+}
+
+void kst_set_batch_max_rows(kst_client *c, uint16_t max_rows)
+{
+    if (!c) {
+        return;
+    }
+    if (max_rows < 1) {
+        max_rows = 1;
+    } else if (max_rows > KST_DEFAULT_BATCH_ROWS) {
+        max_rows = KST_DEFAULT_BATCH_ROWS;
+    }
+    c->batch_max_rows = max_rows;
+}
+
+int kst_flush_batch(kst_client *c)
+{
+    return seal_rows(c);
 }
 
 void kst_close(kst_client *c)
@@ -543,12 +637,11 @@ void kst_close(kst_client *c)
     if (!c) {
         return;
     }
+    (void)seal_rows(c);
     if (c->state == ST_READY) {
-        do_write(c, mono_ms());
+        (void)do_write(c, mono_ms());
     }
-    if (c->fd >= 0) {
-        close(c->fd);
-    }
+    kst_close_fd(&c->fd);
     for (int i = 0; i < c->nschemas; i++) {
         for (int k = 0; k < c->schemas[i].nfields; k++) {
             free((char *)c->schemas[i].fields[k].name);
@@ -558,15 +651,12 @@ void kst_close(kst_client *c)
         free(c->schemas[i].name);
     }
     for (int i = 0; i < c->nobjects; i++) {
-        for (int k = 0; k < 2 * c->objects[i].nattrs; k++) {
-            free(c->objects[i].attrs[k]);
-        }
-        free(c->objects[i].attrs);
-        free(c->objects[i].key);
+        free_object_decl(&c->objects[i]);
     }
     free(c->schemas);
     free(c->objects);
     free(c->ctrl.p);
+    free(c->row_buf.p);
     free(c->q.p);
     free(c->rbuf.p);
     free(c->tmp.p);
@@ -611,12 +701,56 @@ int kst_schema(kst_client *c, const char *name, const kst_field *fields, int nfi
     }
     c->nschemas++;
     if (c->state == ST_READY) {
-        enc_schema(&c->ctrl, c->nschemas, s);
+        (void)enc_schema(&c->ctrl, c->nschemas, s);
     }
     return c->nschemas;
 }
 
-int kst_object(kst_client *c, const char *key, int sid, unsigned interval_s, const char *const *attrs)
+static int fill_object_decl(
+    struct object_decl *out,
+    const char *key,
+    int sid,
+    unsigned interval_s,
+    unsigned stale_after_sec,
+    const char *const *attrs,
+    int nattrs
+)
+{
+    memset(out, 0, sizeof(*out));
+    out->key = dup_str(key);
+    out->attrs = calloc((size_t)(2 * nattrs + 1), sizeof(char *));
+    if (!out->key || !out->attrs) {
+        free(out->key);
+        free(out->attrs);
+        return -1;
+    }
+    for (int i = 0; i < 2 * nattrs; i++) {
+        out->attrs[i] = dup_str(attrs[i]);
+        if (!out->attrs[i]) {
+            for (int k = 0; k < i; k++) {
+                free(out->attrs[k]);
+            }
+            free(out->attrs);
+            free(out->key);
+            return -1;
+        }
+    }
+    out->nattrs = nattrs;
+    out->sid = sid;
+    out->interval = interval_s ? interval_s : 1;
+    out->stale_after = stale_after_sec;
+    out->alive = 1;
+    return 0;
+}
+
+int kst_object_ex(
+    kst_client *c,
+    const char *key,
+    int sid,
+    unsigned interval_s,
+    unsigned stale_after_sec,
+    const char *const *attrs
+)
 {
     if (!c || !key || sid < 1 || sid > c->nschemas) {
         return -1;
@@ -630,40 +764,53 @@ int kst_object(kst_client *c, const char *key, int sid, unsigned interval_s, con
     if (nattrs > 64) {
         return -1;
     }
-    struct object_decl *arr = realloc(c->objects, sizeof(*arr) * (size_t)(c->nobjects + 1));
-    if (!arr) {
+
+    struct object_decl fresh;
+    if (fill_object_decl(&fresh, key, sid, interval_s, stale_after_sec, attrs, nattrs) < 0) {
         return -1;
     }
-    c->objects = arr;
-    struct object_decl *o = &arr[c->nobjects];
-    memset(o, 0, sizeof(*o));
-    o->key = dup_str(key);
-    o->attrs = calloc((size_t)(2 * nattrs + 1), sizeof(char *));
-    if (!o->key || !o->attrs) {
-        free(o->key);
-        free(o->attrs);
-        return -1;
-    }
-    for (int i = 0; i < 2 * nattrs; i++) {
-        o->attrs[i] = dup_str(attrs[i]);
-        if (!o->attrs[i]) {
-            for (int k = 0; k < i; k++) {
-                free(o->attrs[k]);
-            }
-            free(o->attrs);
-            free(o->key);
-            return -1;
+
+    int oid = -1;
+    for (int i = 0; i < c->nobjects; i++) {
+        if (c->objects[i].alive && c->objects[i].sid == sid && strcmp(c->objects[i].key, key) == 0) {
+            free_object_decl(&c->objects[i]);
+            c->objects[i] = fresh;
+            oid = i;
+            break;
         }
     }
-    o->nattrs = nattrs;
-    o->sid = sid;
-    o->interval = interval_s ? interval_s : 1;
-    o->alive = 1;
-    int oid = c->nobjects++;
+    if (oid < 0) {
+        for (int i = 0; i < c->nobjects; i++) {
+            if (!c->objects[i].alive && !c->objects[i].gone_pending) {
+                free_object_decl(&c->objects[i]);
+                c->objects[i] = fresh;
+                oid = i;
+                break;
+            }
+        }
+    }
+    if (oid < 0) {
+        struct object_decl *arr = realloc(c->objects, sizeof(*arr) * (size_t)(c->nobjects + 1));
+        if (!arr) {
+            free_object_decl(&fresh);
+            return -1;
+        }
+        c->objects = arr;
+        oid = c->nobjects++;
+        c->objects[oid] = fresh;
+    }
     if (c->state == ST_READY) {
-        enc_object(&c->ctrl, oid, o);
+        (void)enc_object(&c->ctrl, oid, &c->objects[oid]);
     }
     return oid;
+}
+
+int kst_object(kst_client *c, const char *key, int sid, unsigned interval_s, const char *const *attrs)
+{
+    if (!c) {
+        return -1;
+    }
+    return kst_object_ex(c, key, sid, interval_s, c->default_stale_after, attrs);
 }
 
 int kst_push(kst_client *c, int oid, int64_t ts_ms, const kst_value *vals, int nvals)
@@ -678,44 +825,51 @@ int kst_push(kst_client *c, int oid, int64_t ts_ms, const kst_value *vals, int n
         ts_ms = (real_ms() + step / 2) / step * step;
     }
     uint64_t mask = 0;
+    uint32_t present_cnt = 0;
     for (int i = 0; i < s->nfields && i < nvals; i++) {
         if (vals[i].present) {
             mask |= (uint64_t)1 << i;
+            present_cnt++;
         }
     }
-    buf_t *b = &c->tmp;
-    b->len = 0;
-    uint32_t st = frame_begin(b, T_DATA);
-    if (st == UINT32_MAX) {
-        return -1;
+    uint32_t row_bytes = 20u + 8u * present_cnt;
+    if (c->row_count >= c->batch_max_rows ||
+        (c->row_count > 0 && 15u + c->row_buf.len + row_bytes > (KST_MAX_FRAME / 2u))) {
+        if (seal_rows(c) < 0) {
+            return -1;
+        }
     }
-    uint64_t seq = c->next_seq;
-    int r = put_le(b, seq, 8);
-    r |= put_le(b, 1, 2); /* 行数 */
-    r |= put_le(b, (uint64_t)oid, 4);
-    r |= put_le(b, (uint64_t)ts_ms, 8);
-    r |= put_le(b, mask, 8);
+    uint32_t prev_len = c->row_buf.len;
+    int r = put_le(&c->row_buf, (uint64_t)oid, 4);
+    r |= put_le(&c->row_buf, (uint64_t)ts_ms, 8);
+    r |= put_le(&c->row_buf, mask, 8);
     for (int i = 0; i < s->nfields && i < nvals; i++) {
         if (!vals[i].present) {
             continue;
         }
         if (s->fields[i].kind == KST_GAUGE) {
-            r |= put_f64(b, vals[i].f);
+            r |= put_f64(&c->row_buf, vals[i].f);
         } else {
-            r |= put_le(b, vals[i].u, 8);
+            r |= put_le(&c->row_buf, vals[i].u, 8);
         }
     }
     if (r < 0) {
+        c->row_buf.len = prev_len;
         return -1;
     }
-    frame_end(b, st);
-    c->next_seq++;
-    return q_append_tmp(c);
+    c->row_count++;
+    if (c->row_count >= c->batch_max_rows) {
+        return seal_rows(c);
+    }
+    return 0;
 }
 
 int kst_event(kst_client *c, int oid, int severity, const char *code, const char *text)
 {
     if (!c || oid >= c->nobjects) {
+        return -1;
+    }
+    if (seal_rows(c) < 0) {
         return -1;
     }
     buf_t *b = &c->tmp;
@@ -743,6 +897,9 @@ int kst_event(kst_client *c, int oid, int severity, const char *code, const char
 int kst_gone(kst_client *c, int oid)
 {
     if (!c || oid < 0 || oid >= c->nobjects || !c->objects[oid].alive) {
+        return -1;
+    }
+    if (seal_rows(c) < 0) {
         return -1;
     }
     buf_t *b = &c->tmp;
@@ -804,7 +961,6 @@ int kst_poll(kst_client *c)
         c->last_tx_ms = now;
     }
 
-    /* 写、读、再写一次（读到 WELCOME 或新确认后可能有新东西要发）。 */
     if (do_write(c, now) < 0 || do_read(c) < 0 || do_write(c, now) < 0) {
         conn_fail(c, now);
         return 0;
@@ -820,7 +976,7 @@ int kst_poll(kst_client *c)
         } else if (st != UINT32_MAX) {
             c->ctrl.len = st;
         }
-        c->last_tx_ms = now; /* 发不出去也不要每次都重排一个 */
+        c->last_tx_ms = now;
     }
     return c->state == ST_READY;
 }
@@ -838,12 +994,21 @@ int kst_want_write(const kst_client *c)
     if (c->state == ST_CONNECTING) {
         return 1;
     }
-    return c->ctrl_sent < c->ctrl.len || (c->state == ST_READY && c->q_sent < c->q.len);
+    return c->ctrl_sent < c->ctrl.len || (c->state == ST_READY && (c->q_sent < c->q.len || c->row_count > 0));
 }
 
 uint32_t kst_queued_bytes(const kst_client *c)
 {
-    return c ? c->q.len : 0;
+    if (!c) {
+        return 0;
+    }
+    uint32_t pending = c->row_count > 0 ? (15u + c->row_buf.len) : 0;
+    return c->q.len + pending;
+}
+
+uint32_t kst_pending_rows(const kst_client *c)
+{
+    return c ? c->row_count : 0;
 }
 
 uint64_t kst_dropped_frames(const kst_client *c)

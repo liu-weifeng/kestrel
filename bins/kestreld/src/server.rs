@@ -752,8 +752,8 @@ impl Server {
             log!("syncfs failed; not acknowledging this round");
             return;
         }
-        // 新段已经落盘，被它取代的旧日志现在可以删了。
-        Store::remove_superseded(&superseded);
+        // 新段已经落盘，被它取代的旧日志现在可以删了（同步扣减增量磁盘记账，OT-S01）。
+        self.store.delete_superseded(&superseded);
         for m in marks {
             if let Some(s) = self.sessions.get_mut(&m.session) {
                 s.acked = s.acked.max(m.seq);

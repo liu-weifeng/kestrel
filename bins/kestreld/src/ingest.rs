@@ -3,12 +3,14 @@
 //! 每条连接一个 [`IngestState`]，记着连接内的指标集编号、对象编号各自对应什么。
 //! 这里只动内存和 Store；何时落盘、何时回 ACK 由主循环安排（§3.4）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use kestrel_proto::{errcode, Frame, Schema, OID_NONE, PROTO_VERSION};
 use kestrel_store::{PushError, Store};
 
 use crate::config::Config;
+
+const MAX_UNKNOWN_OIDS_PER_FRAME: usize = 64;
 
 /// 一个会话（底层进程的一次运行）在服务端的记忆，跨连接保留，用来给重传去重。
 #[derive(Clone, Copy, Debug, Default)]
@@ -35,6 +37,62 @@ pub struct IngestState {
 
 fn error(out: &mut Vec<u8>, code: u16, reference: u32, msg: &str) {
     Frame::Error { code, reference, msg: msg.to_string() }.encode(out);
+}
+
+fn handle_data_frame(
+    store: &mut Store,
+    st: &mut IngestState,
+    seq: u64,
+    rows: &[kestrel_proto::Row],
+    now: u32,
+    out: &mut Vec<u8>,
+) {
+    if seq <= st.recv_seq {
+        return;
+    }
+    // RV-37(3)：对同一 DATA 帧里的所有不同未知/已退役对象编号逐一返回 UNKNOWN_OBJECT，使多对象恢复一轮完成。
+    let mut unknown_oids: HashSet<u32> = HashSet::new();
+    let mut told_rejected = false;
+    for r in rows {
+        let id = match st.objects.get(&r.oid) {
+            Some(id) => *id,
+            None => {
+                if unknown_oids.len() < MAX_UNKNOWN_OIDS_PER_FRAME && unknown_oids.insert(r.oid) {
+                    error(out, errcode::UNKNOWN_OBJECT, r.oid, "object not registered on this connection");
+                }
+                continue;
+            }
+        };
+        match store.push(id, r.ts_ms, r.mask, &r.values, now) {
+            Ok(()) => st.rows += 1,
+            Err(PushError::Duplicate) => {}
+            Err(PushError::UnknownObject) => {
+                st.objects.remove(&r.oid);
+                if unknown_oids.len() < MAX_UNKNOWN_OIDS_PER_FRAME && unknown_oids.insert(r.oid) {
+                    error(out, errcode::UNKNOWN_OBJECT, r.oid, "object is retired; register it again");
+                }
+            }
+            Err(PushError::OutOfRange) | Err(PushError::BadRow) => {
+                if !told_rejected {
+                    told_rejected = true;
+                    error(out, errcode::ROW_REJECTED, r.oid, "row rejected: timestamp out of range or malformed");
+                }
+            }
+            Err(PushError::StoreFull) => {
+                if !told_rejected {
+                    told_rejected = true;
+                    error(out, errcode::INTERNAL, r.oid, "store full: disk quota or free space floor reached");
+                }
+            }
+            Err(PushError::Io(e)) => {
+                if !told_rejected {
+                    told_rejected = true;
+                    error(out, errcode::INTERNAL, r.oid, &format!("io error: {}", e));
+                }
+            }
+        }
+    }
+    st.recv_seq = seq;
 }
 
 /// 处理一帧。回给对端的帧追加到 `out`。
@@ -118,49 +176,7 @@ pub fn handle(
             }
         }
         Frame::Data { seq, rows } => {
-            if seq <= st.recv_seq {
-                return Ok(());
-            }
-            // 一帧里同类错误只回一次，免得坏掉的底层把连接刷爆。
-            let mut told_unknown = false;
-            let mut told_rejected = false;
-            for r in &rows {
-                let id = match st.objects.get(&r.oid) {
-                    Some(id) => *id,
-                    None => {
-                        if !told_unknown {
-                            told_unknown = true;
-                            error(out, errcode::UNKNOWN_OBJECT, r.oid, "object not registered on this connection");
-                        }
-                        continue;
-                    }
-                };
-                match store.push(id, r.ts_ms, r.mask, &r.values, now) {
-                    Ok(()) => st.rows += 1,
-                    Err(PushError::Duplicate) => {}
-                    Err(PushError::UnknownObject) => {
-                        // 对象在服务端已经退役（比如被别的连接用新的指标集顶掉）。
-                        st.objects.remove(&r.oid);
-                        if !told_unknown {
-                            told_unknown = true;
-                            error(out, errcode::UNKNOWN_OBJECT, r.oid, "object is retired; register it again");
-                        }
-                    }
-                    Err(PushError::OutOfRange) | Err(PushError::BadRow) => {
-                        if !told_rejected {
-                            told_rejected = true;
-                            error(out, errcode::ROW_REJECTED, r.oid, "row rejected: timestamp out of range or malformed");
-                        }
-                    }
-                    Err(PushError::Io(e)) => {
-                        if !told_rejected {
-                            told_rejected = true;
-                            error(out, errcode::INTERNAL, r.oid, &format!("io error: {}", e));
-                        }
-                    }
-                }
-            }
-            st.recv_seq = seq;
+            handle_data_frame(store, st, seq, &rows, now, out);
         }
         Frame::Event { seq, oid, ts_ms, severity, code, text } => {
             if seq <= st.recv_seq {
@@ -302,5 +318,45 @@ mod tests {
         assert!(matches!(replies[0], Frame::Error { code: errcode::AUTH, .. }));
         let ok = Frame::Hello { version: PROTO_VERSION, source: "t".into(), host: "h".into(), session: 1, token: "secret".into() };
         assert!(!rig.feed(&mut IngestState::default(), ok, T0).0);
+    }
+
+    #[test]
+    fn multi_object_unknown_in_single_data_frame_reports_all_oids() {
+        // RV-37(3): When multiple objects in one DATA frame are unknown or retired simultaneously,
+        // ingest must emit UNKNOWN_OBJECT for every distinct unknown oid (deduping duplicates of the same oid)
+        // so clients recover all objects in 1 round!
+        let mut rig = Rig::new("multi-unknown");
+        let mut st = IngestState::default();
+        rig.feed(&mut st, hello(42), T0);
+        rig.feed(&mut st, schema(), T0);
+        rig.feed(&mut st, object(10), T0);
+        rig.feed(&mut st, object(20), T0);
+
+        // Retire both objects on the store side (simulating simultaneous retirement)
+        let id10 = rig.store.id_of("vm/10").unwrap();
+        let id20 = rig.store.id_of("vm/20").unwrap();
+        rig.store.gone(id10, T0 + 5).unwrap();
+        rig.store.gone(id20, T0 + 5).unwrap();
+
+        let (mask, values) = pack_values(&[Some(1.0f64.to_bits())]);
+        let batch = Frame::Data {
+            seq: 1,
+            rows: vec![
+                Row { oid: 10, ts_ms: (T0 + 10) as i64 * 1000, mask, values: values.clone() },
+                Row { oid: 10, ts_ms: (T0 + 20) as i64 * 1000, mask, values: values.clone() },
+                Row { oid: 20, ts_ms: (T0 + 10) as i64 * 1000, mask, values: values.clone() },
+                Row { oid: 30, ts_ms: (T0 + 10) as i64 * 1000, mask, values },
+            ],
+        };
+        let (close, replies) = rig.feed(&mut st, batch, T0 + 20);
+        assert!(!close);
+        let refs: Vec<u32> = replies
+            .into_iter()
+            .filter_map(|f| match f {
+                Frame::Error { code: errcode::UNKNOWN_OBJECT, reference, .. } => Some(reference),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refs, vec![10, 20, 30], "all distinct unknown/retired oids must be reported in 1 round");
     }
 }

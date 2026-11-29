@@ -19,6 +19,7 @@ pub mod events;
 pub mod registry;
 pub mod rows;
 pub mod seg;
+pub mod types;
 
 pub use burst::Segment;
 pub use detect::DetectCfg;

@@ -13,6 +13,7 @@ use kestrel_proto::wire::{Rd, Wr};
 use kestrel_proto::Schema;
 
 use crate::crc;
+use crate::types::DiskUsage;
 
 const REC_PUT: u8 = 1;
 const REC_DEL: u8 = 2;
@@ -298,12 +299,17 @@ pub struct Registry {
     by_key: HashMap<String, u64>,
     objs: HashMap<u64, ObjMeta>,
     next_id: u64,
+    usage: DiskUsage,
 }
 
 impl Registry {
     /// 读出已有记录，重写成压缩后的样子，然后以追加方式打开（OT-S06）。
     /// `now` 用作所有对象的 `last_seen` 初值（给底层一个失联时限的宽限来重连）。
     pub fn open(path: &Path, now: u32) -> io::Result<Registry> {
+        Self::open_with_usage(path, now, DiskUsage::default())
+    }
+
+    pub(crate) fn open_with_usage(path: &Path, now: u32, usage: DiskUsage) -> io::Result<Registry> {
         let mut objs: HashMap<u64, ObjMeta> = HashMap::new();
         let mut max_seen_id = 0u64;
         let mut corrupted = false;
@@ -413,7 +419,32 @@ impl Registry {
         for (id, m) in &objs {
             by_key.insert(m.key.clone(), *id);
         }
-        Ok(Registry { path: path.to_path_buf(), log, by_key, objs, next_id })
+        Ok(Registry { path: path.to_path_buf(), log, by_key, objs, next_id, usage })
+    }
+
+    pub(crate) fn set_usage(&mut self, usage: DiskUsage) {
+        self.usage = usage;
+    }
+
+    /// 注册表中已持久化的最大对象时间戳（用于冷启动时钟跳变检测，OT-S04）。
+    pub fn max_recorded_ts(&self) -> u32 {
+        self.objs
+            .values()
+            .map(|m| m.created.max(m.state_since).max(m.last_data))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// 墙钟回拨时把超前于当前墙钟的 `last_seen` / 在线态 `state_since` 钳回 `now`，确保失联与退役检测继续正常工作（OT-S04）。
+    pub fn clamp_future_last_seen(&mut self, now: u32) {
+        for m in self.objs.values_mut() {
+            if m.last_seen > now {
+                m.last_seen = now;
+            }
+            if m.state != ObjState::Retired && m.state_since > now {
+                m.state_since = now;
+            }
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -467,7 +498,10 @@ impl Registry {
         };
         let mut body = Vec::new();
         m.encode(&mut Wr::new(&mut body));
-        self.log.write_all(&frame(&body))
+        let rec = frame(&body);
+        self.log.write_all(&rec)?;
+        self.usage.add(rec.len() as u64);
+        Ok(())
     }
 
     /// 退役：状态置为已退役，键改名为 `原键#id`，原键让出来。
@@ -505,7 +539,9 @@ impl Registry {
                 w.u8(REC_DEL);
                 w.u64(id);
             }
-            self.log.write_all(&frame(&body))?;
+            let rec = frame(&body);
+            self.log.write_all(&rec)?;
+            self.usage.add(rec.len() as u64);
         }
         Ok(())
     }

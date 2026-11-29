@@ -6,12 +6,13 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use kestrel_proto::wire::{Rd, Wr};
 
 use crate::crc;
+use crate::types::DiskUsage;
 
 /// 单条事件记录体上限（与线上帧上限一致，防止损坏的长度字段触发巨额内存分配）。
 const MAX_EVENT_RECORD: usize = 1 << 20;
@@ -37,59 +38,133 @@ pub struct EventLog {
     day_bytes: u64,
     max_day_bytes: u64,
     w: Option<BufWriter<File>>,
+    usage: DiskUsage,
 }
 
 fn day_path(dir: &Path, day: u32) -> PathBuf {
     dir.join(format!("ev-{}.log", day))
 }
 
-fn decode(body: &[u8]) -> Option<Event> {
+fn decode_exact(body: &[u8]) -> Option<Event> {
     let mut r = Rd::new(body);
-    Some(Event {
+    let ev = Event {
         ts_ms: r.i64().ok()?,
         obj: r.u64().ok()?,
         severity: r.u8().ok()?,
         source: r.str().ok()?,
         code: r.str().ok()?,
         text: r.str().ok()?,
-    })
+    };
+    if r.remaining() != 0 || ev.ts_ms < 0 {
+        return None;
+    }
+    Some(ev)
 }
 
-/// 流式扫描单日事件文件，截掉末尾因崩溃/写满留下的残缺记录，返回完好部分的长度（OT-S13）。
-fn scan_and_truncate_day(path: &Path) -> io::Result<u64> {
-    let f = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(f) => f,
+fn parse_record_at(data: &[u8], p: usize) -> Option<(usize, Event)> {
+    if data.len().saturating_sub(p) < 8 {
+        return None;
+    }
+    let len = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as usize;
+    let want = u32::from_le_bytes([data[p + 4], data[p + 5], data[p + 6], data[p + 7]]);
+    if len == 0 || len > MAX_EVENT_RECORD || data.len().saturating_sub(p + 8) < len {
+        return None;
+    }
+    let body = &data[p + 8..p + 8 + len];
+    if crc::crc32(body) != want {
+        return None;
+    }
+    decode_exact(body).map(|ev| (8 + len, ev))
+}
+
+fn next_valid_offset(data: &[u8], p: usize) -> Option<usize> {
+    if data.len().saturating_sub(p) >= 8 {
+        let raw_len = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as usize;
+        if raw_len > 0 && raw_len <= MAX_EVENT_RECORD {
+            if let Some(cand) = p.checked_add(8).and_then(|x| x.checked_add(raw_len)) {
+                if cand < data.len() && parse_record_at(data, cand).is_some() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    let mut q = p.saturating_add(1);
+    while q.saturating_add(23) <= data.len() {
+        if parse_record_at(data, q).is_some() {
+            return Some(q);
+        }
+        q += 1;
+    }
+    None
+}
+
+/// 扫描并修复单日事件文件（OT-S13 / RV-35）：
+/// - 若仅有末尾残尾，直接 `set_len` 截掉末尾未写完的字节；
+/// - 若文件中间存在损坏记录、其后仍有有效事件，越过坏记录保留当天后续全部有效事件并原子重写，绝不误截断整天后续记录。
+fn repair_day_file(path: &Path, usage: &DiskUsage) -> io::Result<u64> {
+    let data = match fs::read(path) {
+        Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
-    let total = f.metadata()?.len();
-    let mut r = BufReader::with_capacity(64 * 1024, &f);
-    let mut pos = 0u64;
-    let mut hdr = [0u8; 8];
-    let mut body = Vec::new();
-    while total - pos >= 8 {
-        if r.read_exact(&mut hdr).is_err() {
-            break;
+    let orig_len = data.len() as u64;
+    let mut p = 0usize;
+    let mut prefix_end = 0usize;
+    let mut saw_corruption = false;
+    let mut saw_valid_after_corrupt = false;
+    let mut compacted: Vec<u8> = Vec::new();
+
+    while p < data.len() {
+        if let Some((step, _)) = parse_record_at(&data, p) {
+            if !saw_corruption {
+                prefix_end = p + step;
+            } else {
+                saw_valid_after_corrupt = true;
+                compacted.extend_from_slice(&data[p..p + step]);
+            }
+            p += step;
+            continue;
         }
-        let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-        let want = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        if len > MAX_EVENT_RECORD || total - pos - 8 < len as u64 {
-            break;
+        if !saw_corruption {
+            saw_corruption = true;
+            compacted.extend_from_slice(&data[..prefix_end]);
         }
-        body.resize(len, 0);
-        if r.read_exact(&mut body).is_err() {
-            break;
+        match next_valid_offset(&data, p) {
+            Some(q) => p = q,
+            None => break,
         }
-        if crc::crc32(&body) != want || decode(&body).is_none() {
-            break;
-        }
-        pos += 8 + len as u64;
     }
-    drop(r);
-    if pos < total {
-        f.set_len(pos)?;
+
+    if !saw_corruption {
+        return Ok(orig_len);
     }
-    Ok(pos)
+    if !saw_valid_after_corrupt {
+        // 仅有末尾残尾：截回完好前缀即可。
+        let f = OpenOptions::new().write(true).open(path)?;
+        f.set_len(prefix_end as u64)?;
+        usage.sub(orig_len.saturating_sub(prefix_end as u64));
+        return Ok(prefix_end as u64);
+    }
+
+    let tmp = path.with_extension("log.tmp");
+    {
+        let mut tf = File::create(&tmp)?;
+        tf.write_all(&compacted)?;
+        tf.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(df) = File::open(parent) {
+                let _ = df.sync_all();
+            }
+        }
+    }
+    let new_len = compacted.len() as u64;
+    if orig_len > new_len {
+        usage.sub(orig_len - new_len);
+    }
+    Ok(new_len)
 }
 
 impl EventLog {
@@ -98,15 +173,22 @@ impl EventLog {
     }
 
     pub fn open_with_cap(dir: &Path, max_day_bytes: u64) -> io::Result<EventLog> {
+        Self::open_with_cap_and_usage(dir, max_day_bytes, DiskUsage::default())
+    }
+
+    pub(crate) fn open_with_cap_and_usage(dir: &Path, max_day_bytes: u64, usage: DiskUsage) -> io::Result<EventLog> {
         fs::create_dir_all(dir)?;
-        // 修复最近两天的文件尾部残缺记录，保证重启后未追加前查询以及同日后续追加均不受残尾影响。
         let mut days = list_days(dir)?;
         days.sort_unstable();
         let tail_start = days.len().saturating_sub(2);
         for d in &days[tail_start..] {
-            let _ = scan_and_truncate_day(&day_path(dir, *d))?;
+            let _ = repair_day_file(&day_path(dir, *d), &usage)?;
         }
-        Ok(EventLog { dir: dir.to_path_buf(), day: 0, day_bytes: 0, max_day_bytes, w: None })
+        Ok(EventLog { dir: dir.to_path_buf(), day: 0, day_bytes: 0, max_day_bytes, w: None, usage })
+    }
+
+    pub(crate) fn set_usage(&mut self, usage: DiskUsage) {
+        self.usage = usage;
     }
 
     pub fn set_max_day_bytes(&mut self, max_day_bytes: u64) {
@@ -121,7 +203,7 @@ impl EventLog {
                 old.flush()?;
             }
             let p = day_path(&self.dir, day);
-            let valid_len = scan_and_truncate_day(&p)?;
+            let valid_len = repair_day_file(&p, &self.usage)?;
             let f = OpenOptions::new().create(true).append(true).open(&p)?;
             self.w = Some(BufWriter::new(f));
             self.day = day;
@@ -155,6 +237,7 @@ impl EventLog {
                     return Err(e);
                 }
                 self.day_bytes = self.day_bytes.saturating_add(rec_len);
+                self.usage.add(rec_len);
                 Ok(())
             }
             None => Ok(()),
@@ -188,14 +271,17 @@ impl EventLog {
         let mut removed = 0;
         for day in list_days(&self.dir)? {
             if day.saturating_add(keep_days) < today {
-                fs::remove_file(day_path(&self.dir, day))?;
+                let p = day_path(&self.dir, day);
+                let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                fs::remove_file(&p)?;
+                self.usage.sub(sz);
                 removed += 1;
             }
         }
         Ok(removed)
     }
 
-    /// 磁盘配额告警时淘汰最早一天的历史事件文件（不淘汰 `today`），返回释放字节数（OT-S01）。
+    /// 自身磁盘预算超限时淘汰最早一天的历史事件文件（不淘汰 `today`），返回释放字节数（OT-S01）。
     pub fn evict_oldest_day(&mut self, today: u32) -> io::Result<u64> {
         let mut days = list_days(&self.dir)?;
         days.sort_unstable();
@@ -204,6 +290,7 @@ impl EventLog {
                 let p = day_path(&self.dir, day);
                 let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                 if fs::remove_file(&p).is_ok() {
+                    self.usage.sub(sz);
                     return Ok(sz);
                 }
             }
@@ -232,7 +319,6 @@ fn list_days(dir: &Path) -> io::Result<Vec<u32>> {
 }
 
 /// 一次事件查询：[`EventLog::plan_query`] 生成，[`EventQuery::run`] 可以在任何线程执行。
-/// 执行期间主线程照常追加：读到残缺的尾巴就停，期间被删掉的过期文件跳过。
 pub struct EventQuery {
     dir: PathBuf,
     from_ms: i64,
@@ -250,58 +336,38 @@ impl EventQuery {
         }
         let d0 = (from_ms.max(0) / 86_400_000).min(u32::MAX as i64) as u32;
         let d1 = (to_ms / 86_400_000).min(u32::MAX as i64) as u32;
-        // 事件按收到的那天归档，时间戳可能略早于收到时间，所以多看后一天。
         let last = d1.saturating_add(1);
         let mut days: Vec<u32> = list_days(&dir)?.into_iter().filter(|d| *d >= d0 && *d <= last).collect();
         days.sort_unstable();
         let mut out: VecDeque<Event> = VecDeque::with_capacity(cap.min(1024));
-        let mut hdr = [0u8; 8];
-        let mut body = Vec::new();
         for day in days {
-            let f = match File::open(day_path(&dir, day)) {
-                Ok(f) => f,
+            let data = match fs::read(day_path(&dir, day)) {
+                Ok(d) => d,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            let total = match f.metadata() {
-                Ok(m) => m.len(),
-                Err(_) => continue,
-            };
-            let mut r = BufReader::with_capacity(64 * 1024, f);
-            let mut pos = 0u64;
-            while total - pos >= 8 {
-                if r.read_exact(&mut hdr).is_err() {
-                    break;
-                }
-                let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                let want = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-                if len > MAX_EVENT_RECORD || total - pos - 8 < len as u64 {
-                    break;
-                }
-                body.resize(len, 0);
-                if r.read_exact(&mut body).is_err() {
-                    break;
-                }
-                if crc::crc32(&body) != want {
-                    break;
-                }
-                pos += 8 + len as u64;
-                let ev = match decode(&body) {
-                    Some(e) => e,
-                    None => continue,
-                };
-                if ev.ts_ms < from_ms || ev.ts_ms > to_ms {
-                    continue;
-                }
-                if let Some(id) = obj {
-                    if ev.obj != id {
+            let mut p = 0usize;
+            while p < data.len() {
+                if let Some((step, ev)) = parse_record_at(&data, p) {
+                    p += step;
+                    if ev.ts_ms < from_ms || ev.ts_ms > to_ms {
                         continue;
                     }
+                    if let Some(id) = obj {
+                        if ev.obj != id {
+                            continue;
+                        }
+                    }
+                    if out.len() == cap {
+                        out.pop_front();
+                    }
+                    out.push_back(ev);
+                } else {
+                    match next_valid_offset(&data, p) {
+                        Some(q) => p = q,
+                        None => break,
+                    }
                 }
-                if out.len() == cap {
-                    out.pop_front();
-                }
-                out.push_back(ev);
             }
         }
         Ok(out.into())
@@ -332,7 +398,6 @@ mod tests {
         log.append(&ev(t, 1, "a"), t).unwrap();
         log.append(&ev(t + 10, 2, "b"), t + 10).unwrap();
         log.append(&ev(t + 20, 1, "c"), t + 20).unwrap();
-        // 跨天
         log.append(&ev(t + 86400, 1, "d"), t + 86400).unwrap();
         let ms = |s: u32| s as i64 * 1000;
         let all = log.query(ms(t), ms(t + 90000), None, 100).unwrap();
@@ -354,7 +419,6 @@ mod tests {
         log.append(&ev(t + 10 * 86400, 1, "new"), t + 10 * 86400).unwrap();
         log.flush().unwrap();
         assert_eq!(log.gc(t + 10 * 86400, 5).unwrap(), 1);
-        // 范围很大也只看目录里实际有的那几天。
         let got = log.query(0, i64::MAX, None, 100).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].code, "new");
@@ -370,13 +434,11 @@ mod tests {
             log.append(&ev(t, 1, "before_crash"), t).unwrap();
             log.flush().unwrap();
         }
-        // Append torn garbage to today's log file
         let p = day_path(&dir, day);
         {
             let mut f = OpenOptions::new().append(true).open(&p).unwrap();
             f.write_all(&[0x7f, 0, 0, 0, 0xaa, 0xbb]).unwrap();
         }
-        // Reopen and append another event on the SAME day: torn tail must be truncated first!
         let mut log = EventLog::open_with_cap(&dir, 240).unwrap();
         log.append(&ev(t + 5, 1, "after_crash"), t + 5).unwrap();
         let got = log.query(0, i64::MAX, None, 100).unwrap();
@@ -384,7 +446,6 @@ mod tests {
             got.iter().map(|e| e.code.as_str()).collect::<Vec<_>>(),
             vec!["before_crash", "after_crash"]
         );
-        // Enforce events_max_day_bytes cap
         let mut hit_cap = false;
         for i in 0..20 {
             if log.append(&ev(t + 10 + i, 1, "flood"), t + 10 + i).is_err() {
@@ -393,5 +454,44 @@ mod tests {
             }
         }
         assert!(hit_cap, "expected events_max_day_bytes cap to reject excess appends");
+    }
+
+    #[test]
+    fn mid_file_corruption_preserves_subsequent_valid_events() {
+        // RV-35: bit-rot in a middle event record MUST NOT set_len truncate later valid events of the day!
+        let dir = tmpdir("events-mid-corrupt");
+        let t = 1_700_000_000u32;
+        let day = t / 86400;
+        {
+            let mut log = EventLog::open(&dir).unwrap();
+            log.append(&ev(t, 1, "ev1"), t).unwrap();
+            log.append(&ev(t + 1, 1, "ev2_corrupted"), t + 1).unwrap();
+            log.append(&ev(t + 2, 1, "ev3_kept"), t + 2).unwrap();
+            log.append(&ev(t + 3, 1, "ev4_kept"), t + 3).unwrap();
+            log.flush().unwrap();
+        }
+
+        let p = day_path(&dir, day);
+        let mut raw = fs::read(&p).unwrap();
+        let (first_step, _) = parse_record_at(&raw, 0).unwrap();
+        // Flip payload byte inside record #2 while keeping records #3 and #4 intact!
+        raw[first_step + 10] ^= 0xFF;
+        fs::write(&p, &raw).unwrap();
+
+        // Even before reopen/repair, EventQuery skips the bad record and reads ev3 & ev4
+        let direct = (EventQuery { dir: dir.clone(), from_ms: 0, to_ms: i64::MAX, obj: None, limit: 100 }).run().unwrap();
+        assert_eq!(
+            direct.iter().map(|e| e.code.as_str()).collect::<Vec<_>>(),
+            vec!["ev1", "ev3_kept", "ev4_kept"]
+        );
+
+        // Reopening EventLog repairs mid-file corruption WITHOUT truncating ev3/ev4, and appends ev5 cleanly!
+        let mut log = EventLog::open(&dir).unwrap();
+        log.append(&ev(t + 4, 1, "ev5_after"), t + 4).unwrap();
+        let after = log.query(0, i64::MAX, None, 100).unwrap();
+        assert_eq!(
+            after.iter().map(|e| e.code.as_str()).collect::<Vec<_>>(),
+            vec!["ev1", "ev3_kept", "ev4_kept", "ev5_after"]
+        );
     }
 }

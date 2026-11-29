@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use kestrel_proto::{pack_values, FieldDef, Schema};
-use kestrel_store::{pick_tier, ClassCfg, ObjState, PushError, Store, StoreCfg, TierCfg};
+use kestrel_store::{pick_tier, ClassCfg, ObjState, PushError, Store, StoreCfg, StoreError, TierCfg};
 
 /// 60 的倍数，所以是 1 分钟桶的起点。
 const T0: u32 = 1_700_000_040;
@@ -584,4 +584,181 @@ fn clock_jump_guard_protects_historical_data_until_sustained_samples() {
     let raw2 = s.query_series(id, &["cpu".to_string()], T0, T0 + 60, 600, Some(0), T0 + 60).unwrap();
     assert_eq!(raw2.t.len(), 6);
 }
+
+#[test]
+fn external_low_free_space_refuses_writes_without_evicting_history() {
+    // OT-S01: When disk free space falls below `min_free_bytes` due to external processes
+    // while Kestrel's own usage is well within `max_disk_bytes`, Kestrel MUST refuse writes
+    // (`StoreFull` / `ENOSPC`) WITHOUT evicting any of Kestrel's historical segments or event logs!
+    fn plenty_free(_p: &std::path::Path) -> Option<u64> {
+        Some(10 << 30)
+    }
+    fn external_disk_full(_p: &std::path::Path) -> Option<u64> {
+        Some(0)
+    }
+
+    let dir = tmpdir("ots01-external-full");
+    let mut cfg = StoreCfg::default();
+    cfg.max_disk_bytes = 64 << 20; // 64 MiB own quota (plenty)
+    cfg.min_free_bytes = 1 << 30;  // 1 GiB free floor
+    cfg.startup_grace = 0;
+
+    let mut s = Store::open(&dir, cfg, T0).unwrap();
+    s.set_free_space_fn(plenty_free, T0);
+    let id = reg(&mut s, "vm/hist", T0);
+
+    // Populate two raw windows + two event days and seal historical segments
+    for w in 0..3u32 {
+        let base = T0 + w * 1000;
+        for j in 0..10u32 {
+            push(&mut s, id, base + j * 10, (w * 10 + j) as f64, 0, 1).unwrap();
+        }
+        s.event(Some(id), base as i64 * 1000, 1, "test", "ev", "historical", base);
+        s.flush_all(false, base + 90).unwrap();
+        s.seal_now(base + 90).unwrap();
+        let sup = s.take_superseded();
+        s.delete_superseded(&sup);
+    }
+    let day_next = T0 + 86400;
+    s.event(Some(id), day_next as i64 * 1000, 1, "test", "ev2", "today", day_next);
+    s.flush_all(true, day_next).unwrap();
+
+    let wins_before = s.seg_windows().0;
+    let expired_before = s.seg_stats().windows_expired;
+    let events_before = s.query_events(0, i64::MAX, None, 1000).unwrap().len();
+    assert!(wins_before >= 3);
+    assert!(events_before >= 4);
+    assert!(s.disk_usage_bytes() > 0 && s.disk_usage_bytes() < (1 << 20));
+
+    // External process fills the disk (`avail == 0 < min_free_bytes`, while `disk_usage_bytes << max_disk_bytes`)
+    let now = T0 + 2500;
+    s.set_free_space_fn(external_disk_full, now);
+
+    assert!(matches!(
+        s.register("vm/new-rejected", &schema(), 10, 0, &[], "test", "n1", now),
+        Err(StoreError::StoreFull)
+    ));
+    let (mask, vals) = pack_values(&[Some(99.0f64.to_bits()), Some(0), Some(1)]);
+    assert!(matches!(
+        s.push(id, now as i64 * 1000, mask, &vals, now),
+        Err(PushError::StoreFull)
+    ));
+    let flush_err = s.flush_all(false, now).unwrap_err();
+    assert_eq!(flush_err.raw_os_error(), Some(28));
+    s.tick(now + 10);
+
+    // ZERO historical windows or event logs were evicted!
+    assert_eq!(s.seg_stats().windows_expired, expired_before, "external ENOSPC must NOT evict Kestrel segments");
+    assert_eq!(s.seg_windows().0, wins_before, "all windows must remain intact");
+    assert_eq!(
+        s.query_events(0, i64::MAX, None, 1000).unwrap().len(),
+        events_before,
+        "all event log days must remain intact"
+    );
+}
+
+#[test]
+fn cold_boot_forward_jump_and_backward_jump_maintenance() {
+    // OT-S04:
+    // (1) Cold-booting with wall-clock jumped +30 days ahead of persisted registry/seg timestamps
+    //     MUST hold retention/stale/purge on the very first tick!
+    // (2) Stepping wall-clock backward MUST skip ONLY retention expiration (`seg.expire`, `purge`, `events.gc`)
+    //     while still running `stale` (offline + unload flush) and `retire` maintenance!
+    let dir = tmpdir("ots04-coldboot-and-back");
+    let mut cfg = StoreCfg::default();
+    cfg.startup_grace = 0;
+    cfg.min_free_bytes = 0;
+    cfg.retire_after = 100;
+    cfg.purge_after = 50;
+
+    let id_live;
+    let id_retired;
+    {
+        let mut s = Store::open(&dir, cfg.clone(), T0).unwrap();
+        id_live = reg(&mut s, "vm/live", T0);
+        id_retired = reg(&mut s, "vm/retired", T0);
+        for i in 0..5u32 {
+            push(&mut s, id_live, T0 + 10 * i, i as f64, 0, 1).unwrap();
+        }
+        s.gone(id_retired, T0 + 40).unwrap();
+        s.close(T0 + 40).unwrap();
+    }
+
+    // (1) Cold-boot with uncalibrated RTC jumped +30 days into the future!
+    let bogus_boot = T0 + 30 * 86400;
+    let mut s = Store::open(&dir, cfg.clone(), bogus_boot).unwrap();
+    s.tick(bogus_boot + 5);
+    assert_eq!(s.seg_stats().windows_expired, 0, "cold-boot forward RTC jump must NOT expire historical windows");
+    assert_eq!(s.object(id_live).unwrap().state, ObjState::Live, "cold-boot jump must hold stale transitions");
+    assert!(s.object(id_retired).is_some(), "cold-boot jump must NOT purge retired objects");
+    let raw = s.query_series(id_live, &["cpu".to_string()], T0, T0 + 50, 600, Some(0), T0 + 50).unwrap();
+    assert_eq!(raw.t.len(), 5);
+    drop(s);
+
+    // (2) Normal reopen at T0 + 500, then wall-clock steps backward to T0 + 200:
+    //     - `seg.expire` and `purge` MUST be skipped;
+    //     - `stale` and `retire` MUST still execute on subsequent ticks!
+    let mut s = Store::open(&dir, cfg, T0 + 500).unwrap();
+    s.tick(T0 + 505); // establishes last_tick_now = T0 + 505 (note: purge ran at T0+505 for id_retired if due, so create a fresh retired obj!)
+    let id_ret2 = reg(&mut s, "vm/ret2", T0 + 505);
+    s.gone(id_ret2, T0 + 505).unwrap();
+    let id_watch = reg(&mut s, "vm/watch", T0 + 505);
+    push(&mut s, id_watch, T0 + 505, 7.0, 0, 1).unwrap();
+
+    // Step wall-clock backward from T0 + 505 -> T0 + 200
+    s.tick(T0 + 200);
+    // Advance within the rolled-back epoch (still < last_tick_now = T0 + 505):
+    // TTL is 30s -> at T0 + 240, `id_watch` MUST become Stale and unload its pending row to seg!
+    s.tick(T0 + 240);
+    assert_eq!(s.object(id_watch).unwrap().state, ObjState::Stale, "backward clock step must still run stale detection");
+    assert_eq!(s.loaded(), 0, "stale transition during backward clock step must still unload/flush object");
+
+    // `retire_after` is 100s -> at T0 + 350 (< T0 + 505), `id_watch` MUST transition Stale -> Retired!
+    s.tick(T0 + 350);
+    assert_eq!(s.object(id_watch).unwrap().state, ObjState::Retired, "backward clock step must still run retire");
+    // Meanwhile `purge` MUST still be skipped while clock < high-water mark!
+    s.tick(T0 + 450);
+    assert!(s.object(id_watch).is_some(), "backward clock step must skip retention purge");
+}
+
+#[test]
+fn transient_append_error_retains_pending_rows_for_retry() {
+    // RV-36: When `seg.append` fails transiently during `flush_all` (e.g. log creation I/O error),
+    // `flush_obj` MUST keep `pending` & `closed` rows in memory so the next `flush_all` persists them
+    // without losing a single sample!
+    let dir = tmpdir("rv36-retry");
+    let mut cfg = StoreCfg::default();
+    cfg.min_free_bytes = 0;
+    let mut s = Store::open(&dir, cfg, T0).unwrap();
+    let id = reg(&mut s, "vm/retry", T0);
+
+    for i in 0..8u32 {
+        push(&mut s, id, T0 + 10 * i, (i + 1) as f64, 0, 1).unwrap();
+    }
+
+    // Inject a real transient filesystem error on `seg/raw` (replace dir with regular file -> ENOTDIR even as root)
+    let raw_dir = dir.join("seg/raw");
+    let raw_bak = dir.join("seg/raw.bak");
+    std::fs::rename(&raw_dir, &raw_bak).unwrap();
+    std::fs::write(&raw_dir, b"blocker").unwrap();
+
+    assert!(s.flush_all(false, T0 + 80).is_err(), "flush_all must fail while seg/raw is blocked");
+
+    // Restore `seg/raw` directory and retry `flush_all`: all 8 pending rows + closed 1m bucket MUST be persisted!
+    std::fs::remove_file(&raw_dir).unwrap();
+    std::fs::rename(&raw_bak, &raw_dir).unwrap();
+
+    s.flush_all(false, T0 + 85).unwrap();
+    s.close(T0 + 85).unwrap();
+    drop(s);
+
+    let mut s2 = Store::open(&dir, StoreCfg { min_free_bytes: 0, ..StoreCfg::default() }, T0 + 90).unwrap();
+    let raw = s2.query_series(id, &["cpu".to_string()], T0, T0 + 80, 600, Some(0), T0 + 90).unwrap();
+    assert_eq!(raw.t.len(), 8, "all 8 pending rows must survive transient flush failure");
+    assert_eq!(raw.cols[0].v, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    let agg = s2.query_series(id, &["cpu".to_string()], T0, T0 + 120, 600, Some(1), T0 + 90).unwrap();
+    let total_cnt: u32 = agg.cols[0].count.iter().sum();
+    assert_eq!(total_cnt, 8, "closed and open 1m buckets must also survive transient flush failure");
+}
+
 

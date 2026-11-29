@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use kestrel_proto::{severity, FieldDef, Kind, Schema};
-use kestrel_proto::{split_frame, Frame, Row, OID_NONE, PROTO_VERSION};
+use kestrel_proto::{errcode, split_frame, Frame, Row, OID_NONE, PROTO_VERSION};
 
 /// 一个 DATA 帧里最多放多少行（保证不超过帧长上限）。
 const ROWS_PER_FRAME: usize = 1000;
@@ -293,22 +293,27 @@ impl Client {
 
     /// 注册一个对象。`interval` 是推送间隔（秒）。同一个键再注册一次会更新属性。
     pub fn object(&self, key: &str, schema: SchemaId, interval: u32, attrs: &[(&str, &str)]) -> Object {
+        self.object_with_ttl(key, schema, interval, 0, attrs)
+    }
+
+    /// 注册一个带显式失联时限 `ttl`（秒，0 = 服务端默认）的对象；已注销且 GONE 已刷出的空槽自动复用。
+    pub fn object_with_ttl(&self, key: &str, schema: SchemaId, interval: u32, ttl: u32, attrs: &[(&str, &str)]) -> Object {
         let attrs: Vec<(String, String)> = attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let mut st = self.inner.lock();
         let kinds: Vec<Kind> = match st.schemas.get((schema.0 as usize).wrapping_sub(1)) {
             Some(s) => s.fields.iter().map(|f| f.kind).collect(),
             None => Vec::new(),
         };
-        let decl = ObjDecl { key: key.to_string(), sid: schema.0, interval: interval.max(1), ttl: 0, attrs, alive: true };
-        let oid = match st.objects.iter().position(|o| o.alive && o.key == key && o.sid == schema.0) {
-            Some(i) => {
-                st.objects[i] = decl;
-                i as u32
-            }
-            None => {
-                st.objects.push(decl);
-                st.objects.len() as u32 - 1
-            }
+        let decl = ObjDecl { key: key.to_string(), sid: schema.0, interval: interval.max(1), ttl, attrs, alive: true };
+        let oid = if let Some(i) = st.objects.iter().position(|o| o.alive && o.key == key && o.sid == schema.0) {
+            st.objects[i] = decl;
+            i as u32
+        } else if let Some(i) = (0..st.objects.len()).find(|i| !st.objects[*i].alive && !st.gones.iter().any(|(g, _)| *g == *i as u32)) {
+            st.objects[i] = decl;
+            i as u32
+        } else {
+            st.objects.push(decl);
+            st.objects.len() as u32 - 1
         };
         if st.connected {
             let f = object_frame(oid, &st.objects[oid as usize]);
@@ -592,6 +597,19 @@ fn run_conn(inner: &Arc<Inner>) -> io::Result<()> {
                         let mut st = inner.lock();
                         st.server_errors += 1;
                         st.last_error = format!("server error {} (ref {}): {}", code, reference, msg);
+                        if code == errcode::UNKNOWN_OBJECT {
+                            let idx = reference as usize;
+                            if idx < st.objects.len() && st.objects[idx].alive {
+                                let sid = st.objects[idx].sid;
+                                if sid >= 1 && (sid as usize) <= st.schemas.len() {
+                                    let sf = Frame::Schema { sid, schema: st.schemas[sid as usize - 1].clone() };
+                                    sf.encode(&mut st.ctrl);
+                                }
+                                let of = object_frame(reference, &st.objects[idx]);
+                                of.encode(&mut st.ctrl);
+                                inner.cv.notify_all();
+                            }
+                        }
                     }
                     _ => {}
                 }

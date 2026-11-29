@@ -144,6 +144,7 @@ pub fn response(status: u16, body: &str) -> Vec<u8> {
         400 => "Bad Request",
         404 => "Not Found",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Internal Server Error",
     };
     let mut out = format!(
@@ -165,6 +166,7 @@ fn store_fail(e: StoreError) -> Vec<u8> {
     match e {
         StoreError::NotFound => fail(404, "not found"),
         StoreError::Invalid(m) => fail(400, &m),
+        StoreError::StoreFull => fail(507, "store full: disk quota or free space floor reached"),
         StoreError::Io(e) => fail(500, &e.to_string()),
     }
 }

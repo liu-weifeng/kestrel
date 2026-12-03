@@ -372,13 +372,13 @@ impl Registry {
                         let _ = bf.sync_all();
                     }
                     max_seen_id = max_seen_id.max(scan_disk_max_id(path));
-                    eprintln!(
-                        "kestrel-store: registry corruption detected in {:?} ({} corrupt bytes); backed up to {:?}, recovered {} objects",
+                    crate::diag::emit(crate::diag::Level::Error, format_args!(
+                        "registry corruption detected in {:?} ({} corrupt bytes); backed up to {:?}, recovered {} objects",
                         path,
                         corrupt_bytes,
                         corrupt_backup,
                         objs.len()
-                    );
+                    ));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}

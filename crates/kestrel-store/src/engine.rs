@@ -467,14 +467,13 @@ impl Store {
         let persisted_ts = reg.max_recorded_ts().max(seg.max_recorded_ts());
         let (last_tick_now, clock_jump_samples_needed) =
             if persisted_ts > 0 && now > persisted_ts.saturating_add(CLOCK_JUMP_THRESHOLD_SECS) {
-                eprintln!(
-                    "[{}] warning: cold-boot wall-clock +{}s ahead of persisted data ({} -> {}); holding retention expiry until {} sustained samples",
-                    now,
+                crate::diag::emit(crate::diag::Level::Warn, format_args!(
+                    "cold-boot wall-clock +{}s ahead of persisted data ({} -> {}); holding retention expiry until {} sustained samples",
                     now.saturating_sub(persisted_ts),
                     persisted_ts,
                     now,
                     CLOCK_JUMP_SUSTAINED_SAMPLES
-                );
+                ));
                 (persisted_ts, CLOCK_JUMP_SUSTAINED_SAMPLES)
             } else {
                 (persisted_ts.max(now), 0)
@@ -1139,10 +1138,10 @@ impl Store {
     pub fn tick(&mut self, now: u32) {
         let mut skip_expiry = false;
         if now < self.last_tick_now {
-            eprintln!(
-                "[{}] warning: wall-clock stepped backward ({} -> {}); skipping retention expiry only",
-                now, self.last_tick_now, now
-            );
+            crate::diag::emit(crate::diag::Level::Warn, format_args!(
+                "wall-clock stepped backward ({} -> {}); skipping retention expiry only",
+                self.last_tick_now, now
+            ));
             if now < self.opened {
                 self.opened = now;
             }
@@ -1162,14 +1161,13 @@ impl Store {
         } else if now.saturating_sub(self.last_tick_now) > CLOCK_JUMP_THRESHOLD_SECS
             && self.max_data_ts.saturating_add(CLOCK_JUMP_THRESHOLD_SECS) < now
         {
-            eprintln!(
-                "[{}] warning: uncalibrated wall-clock jump +{}s ({} -> {}) without data; holding retention expiry until {} sustained samples",
-                now,
+            crate::diag::emit(crate::diag::Level::Warn, format_args!(
+                "uncalibrated wall-clock jump +{}s ({} -> {}) without data; holding retention expiry until {} sustained samples",
                 now.saturating_sub(self.last_tick_now),
                 self.last_tick_now,
                 now,
                 CLOCK_JUMP_SUSTAINED_SAMPLES
-            );
+            ));
             self.clock_jump_samples_needed = CLOCK_JUMP_SUSTAINED_SAMPLES;
             let _ = self.enforce_disk_budget(now, true);
             return;

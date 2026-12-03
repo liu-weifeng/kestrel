@@ -19,6 +19,17 @@ extern "C" fn on_signal(_sig: libc::c_int) {
 }
 
 fn main() {
+    // 库内诊断日志接到本进程的日志（级别、journald 前缀）
+    kestrel_store::diag::set_sink(|lv, args| {
+        let lv = match lv {
+            kestrel_store::diag::Level::Error => crate::log::Level::Error,
+            kestrel_store::diag::Level::Warn => crate::log::Level::Warn,
+            kestrel_store::diag::Level::Info => crate::log::Level::Info,
+        };
+        if crate::log::enabled(lv) {
+            crate::log::emit(lv, args);
+        }
+    });
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = match config::Config::from_args(&args) {
         Ok(Some(c)) => c,

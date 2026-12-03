@@ -14,6 +14,7 @@ pub mod burst;
 pub mod cell;
 pub mod crc;
 pub mod detect;
+pub mod diag;
 pub mod engine;
 pub mod events;
 pub mod registry;

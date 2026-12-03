@@ -1140,13 +1140,19 @@ impl SegStore {
                     // RV-34：隔离损坏的旧段为 .seg.corrupt 并标记跳过，防止卡死其它健康窗口封存。
                     let sp = seg_path(&t.dir, done.key);
                     let cp = seg_corrupt_path(&t.dir, done.key);
-                    let _ = fs::rename(&sp, &cp);
+                    let renamed = fs::rename(&sp, &cp);
                     win.has_seg = false;
                     win.seal_quarantined = true;
-                    eprintln!(
-                        "kestrel-store: quarantined corrupt segment {:?} -> {:?} ({})",
-                        sp, cp, e
-                    );
+                    match renamed {
+                        Ok(()) => crate::diag::emit(crate::diag::Level::Error, format_args!(
+                            "quarantined corrupt segment {:?} -> {:?} ({})",
+                            sp, cp, e
+                        )),
+                        Err(re) => crate::diag::emit(crate::diag::Level::Error, format_args!(
+                            "corrupt segment {:?} ({}); rename to {:?} failed: {}, skipping it in memory only",
+                            sp, e, cp, re
+                        )),
+                    }
                 }
                 Err(e)
             }

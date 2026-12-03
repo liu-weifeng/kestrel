@@ -51,6 +51,12 @@ fn stderr_is_journal() -> bool {
     dev.parse::<u64>().ok() == Some(md.dev()) && ino.parse::<u64>().ok() == Some(md.ino())
 }
 
+/// 进程内单调秒数（从 1 起，0 留给“从未记录过”）。
+pub fn mono_secs() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1
+}
+
 pub fn enabled(level: Level) -> bool {
     level <= conf().max
 }
@@ -77,3 +83,22 @@ macro_rules! log_warn { ($($arg:tt)*) => { log_at!($crate::log::Level::Warn, $($
 macro_rules! log_info { ($($arg:tt)*) => { log_at!($crate::log::Level::Info, $($arg)*) }; }
 #[allow(unused_macros)]
 macro_rules! log_debug { ($($arg:tt)*) => { log_at!($crate::log::Level::Debug, $($arg)*) }; }
+
+/// 按调用点限频（docs/logging-standard.md §2.4）：首条立即记，之后每 60 秒最多一条，带被压掉的条数。
+macro_rules! log_rl {
+    ($lvl:expr, $($arg:tt)*) => {{
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SUPPRESSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if $crate::log::enabled($lvl) {
+            let now = $crate::log::mono_secs();
+            let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+            if last == 0 || now.saturating_sub(last) >= 60 {
+                LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+                let n = SUPPRESSED.swap(0, std::sync::atomic::Ordering::Relaxed);
+                $crate::log::emit($lvl, format_args!("{} (suppressed={})", format_args!($($arg)*), n));
+            } else {
+                SUPPRESSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }};
+}

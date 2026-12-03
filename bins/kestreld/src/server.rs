@@ -428,12 +428,12 @@ impl Server {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    log_warn!("accept: {}", e);
+                    log_rl!(crate::log::Level::Warn, "accept: {}", e);
                     return;
                 }
             };
             if !can_accept_conn(is_http, self.n_ingest, self.n_http, self.cfg.max_conns) {
-                log_warn!("too many {} connections, dropping {}", if is_http { "http" } else { "ingest" }, addr);
+                log_rl!(crate::log::Level::Warn, "too many {} connections, dropping {}", if is_http { "http" } else { "ingest" }, addr);
                 continue;
             }
             if stream.set_nonblocking(true).is_err() {
@@ -613,7 +613,7 @@ impl Server {
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            log_warn!("ingest {}: {}", peer, e);
+                            log_rl!(crate::log::Level::Warn, "ingest {}: {}", peer, e);
                             *close_after_write = true;
                             break;
                         }

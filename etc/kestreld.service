@@ -5,6 +5,7 @@ Wants=network-online.target time-sync.target
 
 [Service]
 ExecStart=/usr/bin/kestreld --config /etc/kestrel/kestreld.conf
+Environment=KESTREL_LOG=info
 Restart=on-failure
 RestartSec=2
 # SIGTERM 时 kestreld 会把内存里的数据写完并同步后退出。

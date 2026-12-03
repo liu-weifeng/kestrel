@@ -94,12 +94,6 @@ pub fn now_ms() -> i64 {
     }
 }
 
-macro_rules! log {
-    ($($arg:tt)*) => {
-        eprintln!("[{}] {}", $crate::server::now_ms() / 1000, format!($($arg)*))
-    };
-}
-
 fn cvt(rc: libc::c_int) -> io::Result<libc::c_int> {
     if rc < 0 {
         Err(io::Error::last_os_error())
@@ -387,7 +381,7 @@ impl Server {
 
     pub fn run(&mut self) -> io::Result<()> {
         let mut evs = vec![libc::epoll_event { events: 0, u64: 0 }; 256];
-        log!(
+        log_info!(
             "kestreld up: data={} ingest={} http={} objects={}",
             self.cfg.data,
             self.cfg.listen,
@@ -412,10 +406,10 @@ impl Server {
             }
             self.timers(now);
         }
-        log!("stopping: flushing");
+        log_info!("stopping: flushing");
         let now = (now_ms() / 1000) as u32;
         if let Err(e) = self.store.close(now) {
-            log!("final flush failed: {}", e);
+            log_error!("final flush failed: {}", e);
         }
         // 收尾时直接在这里同步，不经同步线程。
         if let Ok(dir) = File::open(&self.cfg.data) {
@@ -434,12 +428,12 @@ impl Server {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    log!("accept: {}", e);
+                    log_warn!("accept: {}", e);
                     return;
                 }
             };
             if !can_accept_conn(is_http, self.n_ingest, self.n_http, self.cfg.max_conns) {
-                log!("too many {} connections, dropping {}", if is_http { "http" } else { "ingest" }, addr);
+                log_warn!("too many {} connections, dropping {}", if is_http { "http" } else { "ingest" }, addr);
                 continue;
             }
             if stream.set_nonblocking(true).is_err() {
@@ -462,7 +456,7 @@ impl Server {
             self.next_gen = self.next_gen.wrapping_add(1).max(1);
             let token = ((gen as u64) << 32) | (idx as u64 + TOKEN_BASE);
             if let Err(e) = self.ep.add(stream.as_raw_fd(), EV_IN, token) {
-                log!("epoll add: {}", e);
+                log_warn!("epoll add: {}", e);
                 self.free.push(idx);
                 if is_http {
                     self.n_http -= 1;
@@ -589,7 +583,7 @@ impl Server {
                 loop {
                     if !st.hello {
                         if let Err(msg) = check_pre_hello_buf(&rbuf[used..]) {
-                            log!("ingest {}: {}", peer, msg);
+                            log_warn!("ingest {}: {}", peer, msg);
                             Frame::Error { code: errcode::BAD_FRAME, reference: 0, msg: msg.to_string() }.encode(wbuf);
                             *close_after_write = true;
                             used = rbuf.len();
@@ -612,14 +606,14 @@ impl Server {
                                 wbuf,
                             );
                             if let Err(msg) = r {
-                                log!("ingest {}: {}", peer, msg);
+                                log_warn!("ingest {}: {}", peer, msg);
                                 *close_after_write = true;
                                 break;
                             }
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            log!("ingest {}: {}", peer, e);
+                            log_warn!("ingest {}: {}", peer, e);
                             *close_after_write = true;
                             break;
                         }
@@ -722,7 +716,7 @@ impl Server {
                     if let Some(s) = self.sessions.get_mut(&st.session) {
                         s.recv_seq = s.recv_seq.max(st.recv_seq);
                     }
-                    log!("ingest {} ({}@{}) closed: {} objects, {} rows", conn.peer, st.source, st.host, st.objects.len(), st.rows);
+                    log_info!("ingest {} ({}@{}) closed: {} objects, {} rows", conn.peer, st.source, st.host, st.objects.len(), st.rows);
                 }
             }
             // 关闭描述符会让内核自动把它从 epoll 里拿掉。
@@ -749,7 +743,7 @@ impl Server {
         if SYNC_FAILED.load(Ordering::SeqCst) {
             self.sync_errors += 1;
             self.store.restore_superseded(superseded);
-            log!("syncfs failed; not acknowledging this round");
+            log_error!("syncfs failed; not acknowledging this round");
             return;
         }
         // 新段已经落盘，被它取代的旧日志现在可以删了（同步扣减增量磁盘记账，OT-S01）。
@@ -784,7 +778,7 @@ impl Server {
             self.seal_ms_last = done.elapsed_ms;
             self.seal_ms_max = self.seal_ms_max.max(done.elapsed_ms);
             if let Err(e) = self.store.finish_seal(done) {
-                log!("seal failed: {}", e);
+                log_error!("seal failed: {}", e);
             }
             self.seal_busy = false;
         }
@@ -836,8 +830,8 @@ impl Server {
             let wall_delta = now.saturating_sub(self.last_tick) as u64;
             let mono_delta = self.last_tick_mono.elapsed().as_secs();
             if wall_delta > mono_delta.saturating_add(3600) {
-                log!(
-                    "warning: wall-clock jumped +{}s while monotonic elapsed {}s (OT-S04)",
+                log_warn!(
+                    "wall-clock jumped +{}s while monotonic elapsed {}s (OT-S04)",
                     wall_delta,
                     mono_delta
                 );
@@ -854,7 +848,7 @@ impl Server {
                             // D-2: 封存通道断开时立即调 finish_seal 解冻日志并清零 seal_busy，绝不永久卡死。
                             let done = job.abort(io::Error::other("seal thread disconnected"));
                             if let Err(e) = self.store.finish_seal(done) {
-                                log!("seal send failed: {}", e);
+                                log_error!("seal send failed: {}", e);
                             }
                             self.seal_busy = false;
                         }
@@ -878,7 +872,7 @@ impl Server {
         self.flush_ms_max = self.flush_ms_max.max(self.flush_ms_last);
         if let Err(e) = res {
             // 没写完整就不确认；数据还在内存里，下一轮再写。
-            log!("flush failed: {}", e);
+            log_error!("flush failed: {}", e);
             return;
         }
         let mut marks = Vec::new();

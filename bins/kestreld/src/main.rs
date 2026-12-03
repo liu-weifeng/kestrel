@@ -3,6 +3,9 @@
 //! 接收底层服务推来的数据（默认端口 7410），落盘到数据目录，
 //! 并在 HTTP 端口（默认 7411）上提供查询（§9）。单线程 epoll，另有一个只做 `syncfs` 的线程。
 
+#[macro_use]
+mod log;
+
 mod config;
 mod http;
 mod ingest;
@@ -24,13 +27,13 @@ fn main() {
             return;
         }
         Err(e) => {
-            eprintln!("kestreld: {}", e);
+            log_error!("{}", e);
             eprint!("{}", config::USAGE);
             std::process::exit(2);
         }
     };
     if let Err(e) = std::fs::create_dir_all(&cfg.data) {
-        eprintln!("kestreld: create {}: {}", cfg.data, e);
+        log_error!("create {}: {}", cfg.data, e);
         std::process::exit(1);
     }
     unsafe {
@@ -41,12 +44,12 @@ fn main() {
     let mut srv = match server::Server::new(cfg) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("kestreld: {}", e);
+            log_error!("{}", e);
             std::process::exit(1);
         }
     };
     if let Err(e) = srv.run() {
-        eprintln!("kestreld: {}", e);
+        log_error!("{}", e);
         std::process::exit(1);
     }
 }

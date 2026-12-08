@@ -68,7 +68,7 @@ pub fn emit(level: Level, args: std::fmt::Arguments<'_>) {
     } else {
         format!("[{}] {} {}\n", crate::server::now_ms() / 1000, level.name(), args)
     };
-    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    std::io::stderr().lock().write_all(line.as_bytes()).ok();
 }
 
 macro_rules! log_at {

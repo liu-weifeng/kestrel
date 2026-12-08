@@ -34,5 +34,5 @@ pub(crate) fn emit(level: Level, args: std::fmt::Arguments<'_>) {
         Level::Info => "info",
     };
     let line = format!("kestrel-store: {name}: {args}\n");
-    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    std::io::stderr().lock().write_all(line.as_bytes()).ok();
 }

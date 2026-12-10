@@ -408,3 +408,95 @@ fn eviction_never_touches_active_window_and_evicts_raw_before_agg() {
     assert_eq!(decode(&s.read(2, 1, Some(RS), 0, u32::MAX).unwrap().1), vec![(base + 3600, 200)]);
     assert_eq!(s.evict_oldest_window(now + 15), 0, "active windows in all tiers must remain untouched");
 }
+
+#[test]
+fn reopen_skips_corrupt_mid_log_block_and_recovers_trailing_blocks() {
+    // OT-S12: A corrupt block in the middle of an active `.log` must NOT truncate all subsequent valid blocks;
+    // `ActiveLog::load` scans forward on 8-byte alignment, recovers subsequent valid blocks, and only trims a torn tail.
+    let dir = tmpdir("seg-mid-corrupt-ots12");
+    {
+        let mut s = SegStore::open(&dir, specs(), 30, T0).unwrap();
+        s.append(0, 1, RS, &rows(&[(T0 + 10, 10)]), T0).unwrap();
+        s.flush_writes().unwrap();
+        s.append(0, 2, RS, &rows(&[(T0 + 20, 20)]), T0).unwrap();
+        s.flush_writes().unwrap();
+        s.append(0, 1, RS, &rows(&[(T0 + 30, 30)]), T0).unwrap();
+        s.flush_writes().unwrap();
+        s.append(0, 3, RS, &rows(&[(T0 + 40, 40)]), T0).unwrap();
+        s.flush_writes().unwrap();
+    }
+
+    let logp = std::fs::read_dir(dir.join("raw")).unwrap().next().unwrap().unwrap().path();
+    let blk_len = (BLK_HDR + RS) as u64;
+    assert_eq!(std::fs::metadata(&logp).unwrap().len(), 4 * blk_len);
+
+    // Corrupt block #2 (at offset `blk_len`) AND append a 5-byte torn tail after block #4
+    let mut f = OpenOptions::new().read(true).write(true).open(&logp).unwrap();
+    f.write_all_at(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0xff, 0x11, 0x22], blk_len + 4).unwrap();
+    f.seek(SeekFrom::End(0)).unwrap();
+    f.write_all(&[0x4b, 0x42, 0x4c, 0x4b, 0x99]).unwrap();
+    drop(f);
+
+    let mut s = SegStore::open(&dir, specs(), 30, T0 + 50).unwrap();
+    assert_eq!(
+        std::fs::metadata(&logp).unwrap().len(),
+        4 * blk_len,
+        "only the 5-byte torn tail after block #4 should be truncated"
+    );
+    assert_eq!(read(&s, 1, 0, u32::MAX), vec![(T0 + 10, 10), (T0 + 30, 30)]);
+    assert!(read(&s, 2, 0, u32::MAX).is_empty(), "corrupt middle block #2 is skipped");
+    assert_eq!(read(&s, 3, 0, u32::MAX), vec![(T0 + 40, 40)], "trailing valid block #4 must survive");
+
+    // Sealing the recovered window also succeeds and preserves blocks #1, #3, #4
+    s.append(0, 1, RS, &rows(&[(T0 + 50, 50)]), T0 + 50).unwrap();
+    assert_eq!(s.maintain(T0 + 200).unwrap(), 1);
+    assert_eq!(read(&s, 1, 0, u32::MAX), vec![(T0 + 10, 10), (T0 + 30, 30), (T0 + 50, 50)]);
+    assert_eq!(read(&s, 3, 0, u32::MAX), vec![(T0 + 40, 40)]);
+}
+
+#[test]
+fn failing_head_window_backs_off_so_newer_windows_and_tiers_seal() {
+    // OT-S16: Repeatedly failing to seal window 1 must apply per-window exponential backoff
+    // so `next_seal` skips it during backoff and seals healthy newer windows and other tiers!
+    let dir = tmpdir("seg-backoff-ots16");
+    let two_tiers = vec![
+        TierSpec { name: "raw".into(), window: 100, span: 5000, seal: true },
+        TierSpec { name: "a300".into(), window: 300, span: 50_000, seal: true },
+    ];
+    let mut s = SegStore::open(&dir, two_tiers, 30, T0).unwrap();
+    let b300 = T0 - T0 % 300;
+    s.append(0, 1, RS, &rows(&[(T0 + 10, 1)]), T0).unwrap();
+    s.append(0, 1, RS, &rows(&[(T0 + 110, 2)]), T0).unwrap();
+    s.append(1, 1, RS, &rows(&[(b300 + 10, 3)]), T0).unwrap();
+    s.flush_writes().unwrap();
+
+    // At T0 + 400 all three windows are due. Simulate head-of-line window (raw T0) failing twice!
+    let t_fail1 = T0 + 400;
+    let mut job1 = s.next_seal(t_fail1).unwrap().unwrap();
+    assert_eq!(job1.key, (T0, 100));
+    job1.force_panic_for_test();
+    assert!(s.finish_seal(job1.run()).is_err());
+
+    // 5 seconds later (t_fail1 + 5, within 1st 10s backoff): `next_seal` MUST skip raw(T0)
+    // and seal healthy raw(T0+100) and a300(b300)!
+    let job_w2 = s.next_seal(t_fail1 + 5).unwrap().expect("healthy window 2 must not be head-of-line blocked");
+    assert_eq!((job_w2.tier, job_w2.key), (0, (T0 + 100, 100)));
+    s.finish_seal(job_w2.run()).unwrap();
+
+    let job_t2 = s.next_seal(t_fail1 + 5).unwrap().expect("healthy tier 2 must not be head-of-line blocked");
+    assert_eq!((job_t2.tier, job_t2.key), (1, (b300, 300)));
+    s.finish_seal(job_t2.run()).unwrap();
+    assert!(s.next_seal(t_fail1 + 5).unwrap().is_none(), "backed-off window 1 must stay skipped until retry_after");
+
+    // At t_fail1 + 10, 1st backoff expires -> fail a 2nd time -> exponential backoff increases to 60s!
+    let mut job_retry1 = s.next_seal(t_fail1 + 10).unwrap().expect("window 1 eligible after 1st backoff");
+    assert_eq!(job_retry1.key, (T0, 100));
+    job_retry1.force_panic_for_test();
+    assert!(s.finish_seal(job_retry1.run()).is_err());
+    assert!(s.next_seal(t_fail1 + 50).unwrap().is_none(), "2nd failure must apply 60s exponential backoff");
+
+    // At t_fail1 + 70, 2nd backoff expires and window 1 finally seals cleanly
+    let job_ok = s.next_seal(t_fail1 + 70).unwrap().expect("window 1 eligible after 60s backoff");
+    s.finish_seal(job_ok.run()).unwrap();
+    assert_eq!(s.stats().seals, 3);
+}

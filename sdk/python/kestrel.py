@@ -22,6 +22,7 @@ import collections
 import os
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -42,6 +43,7 @@ _ROWS_PER_FRAME = 1000
 _MAX_FRAME = 1 << 20
 _PING_EVERY = 15.0
 _MAX_BACKOFF = 30.0
+_CLOCK_SKEW_WARN_MS = 60000
 
 
 class Field(object):
@@ -162,6 +164,8 @@ class Client(object):
         self.dropped_frames = 0
         self.server_errors = 0
         self.last_error = ""
+        self.clock_skew_ms = 0
+        self._skew_warned = False
 
         self._thread = threading.Thread(target=self._worker, name="kestrel-client")
         self._thread.daemon = True
@@ -256,6 +260,7 @@ class Client(object):
                 acked_seq=self._acked,
                 server_errors=self.server_errors,
                 last_error=self.last_error,
+                clock_skew_ms=self.clock_skew_ms,
             )
 
     def close(self, timeout=2.0):
@@ -434,12 +439,13 @@ class Client(object):
         sock.settimeout(0.2)
         started = time.time()
         last_seq = None
+        server_time_ms = 0
         while last_seq is None:
             fr = self._next_frame(rbuf)
             if fr is not None:
                 ty, payload = fr
                 if ty == _T_WELCOME:
-                    _, _, last_seq = struct.unpack_from("<HqQ", payload, 0)
+                    _, server_time_ms, last_seq = struct.unpack_from("<HqQ", payload, 0)
                     break
                 if ty == _T_ERROR:
                     code, _ = struct.unpack_from("<HI", payload, 0)
@@ -452,8 +458,14 @@ class Client(object):
                     return True
             self._recv(sock, rbuf)
 
+        skew_ms = (int(time.time() * 1000) - server_time_ms) if server_time_ms > 0 else 0
+        warn_skew = False
         # 重新声明所有指标集和对象；之后的新声明走 _ctrl。
         with self._cv:
+            self.clock_skew_ms = skew_ms
+            if server_time_ms > 0 and abs(skew_ms) >= _CLOCK_SKEW_WARN_MS and not self._skew_warned:
+                self._skew_warned = True
+                warn_skew = True
             self._ack(last_seq)
             decls = bytearray()
             for sid in range(1, len(self._schemas) + 1):
@@ -467,6 +479,8 @@ class Client(object):
             self.last_error = ""
             sent_upto = self._acked      # 没确认的全部重发
             self._cv.notify_all()
+        if warn_skew:
+            sys.stderr.write("kestrel: warning: local clock skew vs server is %dms\n" % skew_ms)
         sock.settimeout(10.0)
         sock.sendall(bytes(decls))
 

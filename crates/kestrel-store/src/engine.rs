@@ -77,6 +77,18 @@ impl LiveObj {
     fn has_unwritten(&self) -> bool {
         !self.pending.is_empty() || !self.closed.is_empty() || self.accs.iter().any(|a| a.dirty_snap)
     }
+
+    /// 时钟回拨后钳制滞留在未来的 `last_ts` 与累计量差分基线（OT-S05，§3.3）。
+    fn clamp_future_ts(&mut self, anchor: u32) {
+        if self.last_ts > anchor {
+            self.last_ts = anchor;
+        }
+        for c in &mut self.ctr {
+            if matches!(*c, Some((_, pt)) if pt > anchor) {
+                *c = None;
+            }
+        }
+    }
 }
 
 fn track_states(
@@ -435,6 +447,7 @@ pub struct Store {
     free_space_ok: bool,
     dropped_in_round: bool,
     last_tick_now: u32,
+    prev_tick_now: u32,
     max_data_ts: u32,
     clock_jump_samples_needed: u32,
 }
@@ -498,6 +511,7 @@ impl Store {
             free_space_ok,
             dropped_in_round: false,
             last_tick_now,
+            prev_tick_now: now,
             max_data_ts: persisted_ts,
             clock_jump_samples_needed,
         })
@@ -618,9 +632,16 @@ impl Store {
     }
 
     pub fn finish_seal(&mut self, done: SealDone) -> io::Result<()> {
+        let tier = done.tier_index();
+        let win = done.window();
+        let started_at = done.started_at();
+        let corrupt_old = done.is_corrupt_old_seg();
         let r = self.seg.finish_seal(done);
-        if r.is_err() {
+        if let Err(ref e) = r {
             self.stats.io_errors += 1;
+            let tname = self.seg.spec(tier).name.clone();
+            let code = if corrupt_old { "seal.quarantined" } else { "seal.error" };
+            self.emit(0, 2, code, format!("tier={} window={}-{} err={}", tname, win.0, win.1, e), started_at);
         }
         r
     }
@@ -784,7 +805,11 @@ impl Store {
     ) -> Result<u64, StoreError> {
         let mut came_back = false;
         let mut changed = false;
+        let mut host_changed = false;
         if let Some(m) = self.reg.get_mut(id) {
+            let old_attr_host = m.attr("host");
+            let new_attr_host = attrs.iter().find(|(k, _)| k == "host").map(|(_, v)| v.as_str());
+            host_changed = m.host != host || old_attr_host != new_attr_host;
             came_back = m.state != ObjState::Live;
             changed = came_back
                 || m.attrs.as_slice() != attrs
@@ -813,6 +838,10 @@ impl Store {
         }
         if let Some(o) = self.live.get_mut(&id) {
             o.apply_schema(schema);
+            if host_changed {
+                // OT-S23（§2.2）：对象上报主机切换（如 VM 热迁移交接）时重置累计量差分基线，防止跨进程假尖峰。
+                o.ctr.fill(None);
+            }
         } else {
             self.ensure_loaded(id, now)?;
         }
@@ -875,6 +904,10 @@ impl Store {
         match &r {
             Ok(()) => self.stats.rows_ok += 1,
             Err(PushError::Duplicate) => self.stats.rows_dup += 1,
+            Err(PushError::OutOfRange) => {
+                self.stats.rows_rejected += 1;
+                self.stats.rows_out_of_range += 1;
+            }
             Err(PushError::Io(_)) | Err(PushError::StoreFull) => self.stats.io_errors += 1,
             Err(_) => self.stats.rows_rejected += 1,
         }
@@ -922,6 +955,13 @@ impl Store {
                 return Err(PushError::OutOfRange);
             }
             ts = ts64 as u32;
+            if o.last_ts > now.saturating_add(cfg.max_skew)
+                && ts <= now.saturating_add(cfg.max_skew)
+                && ts64 + o.raw_span as u64 > now as u64
+            {
+                let anchor = now.saturating_sub(step).min(ts.saturating_sub(1));
+                o.clamp_future_ts(anchor);
+            }
             if ts <= o.last_ts {
                 return Err(PushError::Duplicate);
             }
@@ -1077,9 +1117,22 @@ impl Store {
     }
 
     pub fn event(&mut self, id: Option<u64>, ts_ms: i64, severity: u8, source: &str, code: &str, text: &str, now: u32) {
+        self.try_event(id, ts_ms, severity, source, code, text, now).ok();
+    }
+
+    pub fn try_event(
+        &mut self,
+        id: Option<u64>,
+        ts_ms: i64,
+        severity: u8,
+        source: &str,
+        code: &str,
+        text: &str,
+        now: u32,
+    ) -> Result<(), PushError> {
         if !self.enforce_disk_budget(now, false) {
             self.stats.io_errors += 1;
-            return;
+            return Err(PushError::StoreFull);
         }
         let ev = Event {
             ts_ms,
@@ -1089,10 +1142,12 @@ impl Store {
             code: code.to_string(),
             text: text.to_string(),
         };
-        if self.events.append(&ev, now).is_err() {
+        if let Err(e) = self.events.append(&ev, now) {
             self.stats.io_errors += 1;
+            return Err(PushError::Io(e));
         }
         self.stats.events += 1;
+        Ok(())
     }
 
     fn set_state(&mut self, id: u64, state: ObjState, now: u32) {
@@ -1131,29 +1186,49 @@ impl Store {
         self.retire(id, now, "gone")
     }
 
-    /// 周期性维护（OT-S04）：
+    fn clamp_future_live(&mut self, now: u32) {
+        for (id, o) in self.live.iter_mut() {
+            if o.last_ts > now {
+                let anchor = now.saturating_sub(o.interval);
+                o.clamp_future_ts(anchor);
+                if let Some(m) = self.reg.get_mut(*id) {
+                    if m.last_data > anchor {
+                        m.last_data = anchor;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 周期性维护（OT-S04 / OT-S05）：
     /// - 墙钟前跳（含冷启动 RTC 超前）且无新纪元持续样本时，冻结整个过期/失联判罚；
-    /// - 墙钟回拨时，**仅跳过过期删除（`purge`、`seg.expire`、`events.gc`）**，
-    ///   失联卸载刷写、退役与自身磁盘配额检查照常执行！
+    /// - 墙钟回拨时，钳制滞留在未来的 `last_seen` / `LiveObj.last_ts` / `ctr` 基线，
+    ///   并**仅跳过过期删除（`purge`、`seg.expire`、`events.gc`）**，失联卸载刷写、退役与自身磁盘配额检查照常执行！
     pub fn tick(&mut self, now: u32) {
         let mut skip_expiry = false;
-        if now < self.last_tick_now {
+        if now < self.prev_tick_now {
             crate::diag::emit(crate::diag::Level::Warn, format_args!(
-                "wall-clock stepped backward ({} -> {}); skipping retention expiry only",
-                self.last_tick_now, now
+                "wall-clock stepped backward ({} -> {}); clamping future timestamps and skipping retention expiry",
+                self.prev_tick_now, now
             ));
             if now < self.opened {
                 self.opened = now;
             }
             self.reg.clamp_future_last_seen(now);
+            self.clamp_future_live(now);
+        }
+        if now < self.last_tick_now {
             skip_expiry = true;
+            self.prev_tick_now = now;
         } else if self.clock_jump_samples_needed > 0 {
             if now <= self.last_tick_now.saturating_add(CLOCK_JUMP_THRESHOLD_SECS) {
                 self.clock_jump_samples_needed = 0;
                 self.last_tick_now = now;
+                self.prev_tick_now = now;
             } else if self.max_data_ts.saturating_add(CLOCK_JUMP_THRESHOLD_SECS) >= now {
                 self.clock_jump_samples_needed = 0;
                 self.last_tick_now = now;
+                self.prev_tick_now = now;
             } else {
                 let _ = self.enforce_disk_budget(now, true);
                 return;
@@ -1173,6 +1248,7 @@ impl Store {
             return;
         } else {
             self.last_tick_now = now;
+            self.prev_tick_now = now;
         }
 
         let mut stale = Vec::new();

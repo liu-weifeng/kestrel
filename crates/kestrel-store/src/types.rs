@@ -386,6 +386,7 @@ pub struct Stats {
     pub rows_ok: u64,
     pub rows_dup: u64,
     pub rows_rejected: u64,
+    pub rows_out_of_range: u64,
     pub events: u64,
     pub bursts: u64,
     pub flushes: u64,

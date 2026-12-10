@@ -521,6 +521,7 @@ fn stats(store: &Store, info: &ServerInfo, now: u32) -> Vec<u8> {
             ("rows_ok", json::int(st.rows_ok)),
             ("rows_dup", json::int(st.rows_dup)),
             ("rows_rejected", json::int(st.rows_rejected)),
+            ("rows_out_of_range", json::int(st.rows_out_of_range)),
             ("events", json::int(st.events)),
             ("bursts", json::int(st.bursts)),
             ("flushes", json::int(st.flushes)),

@@ -761,4 +761,109 @@ fn transient_append_error_retains_pending_rows_for_retry() {
     assert_eq!(total_cnt, 8, "closed and open 1m buckets must also survive transient flush failure");
 }
 
+#[test]
+fn clock_rollback_reanchors_future_last_ts_without_dropping_samples() {
+    // OT-S05: When server clock was skewed into the future and then stepped back by NTP
+    // (both small step-back via `tick` and large step-back > `max_skew` directly on `push`),
+    // `LiveObj.last_ts` and future counter baselines must clamp back so new samples are NOT dropped as Duplicate!
+    let dir = tmpdir("ots05-rollback");
+    let mut cfg = StoreCfg::default();
+    cfg.min_free_bytes = 0;
+    cfg.startup_grace = 0;
+    let t_future = T0 + 600;
+    let mut s = Store::open(&dir, cfg, t_future).unwrap();
+    let id_a = reg(&mut s, "vm/rollback-tick", t_future);
+    let id_b = reg(&mut s, "vm/rollback-push", t_future);
+
+    // Push samples while clock was skewed at t_future (T0 + 600) and run tick at T0 + 605
+    push(&mut s, id_a, t_future, 10.0, 1_000, 1).unwrap();
+    push(&mut s, id_b, t_future, 20.0, 5_000, 1).unwrap();
+    s.tick(t_future + 5);
+
+    // (1) Before `tick` runs in the new epoch, `push` arrives at `now = T0 + 200` (400s step-back > max_skew=120s):
+    //     `push_inner` must clamp future `last_ts` (`T0 + 600 > T0 + 200 + 120`) and accept the sample!
+    push(&mut s, id_b, T0 + 200, 21.0, 5_100, 1).unwrap();
+    push(&mut s, id_b, T0 + 210, 22.0, 5_600, 1).unwrap();
+    let raw_b = s.query_series(id_b, &[], T0 + 190, T0 + 220, 100, Some(0), T0 + 210).unwrap();
+    assert_eq!(raw_b.t, vec![T0 + 200, T0 + 210]);
+    assert!(raw_b.cols[1].v[0].is_nan(), "future counter baseline must reset on rollback");
+    assert_eq!(raw_b.cols[1].v[1], 50.0, "subsequent counter rate must resume normally");
+
+    // (2) Now `tick` runs with a smaller step-back (e.g. from T0 + 605 -> T0 + 550, 55s < max_skew):
+    //     `id_a` had `last_ts = T0 + 600 > T0 + 550`; `tick(T0 + 550)` must clamp `id_a.last_ts` so T0 + 550 is accepted!
+    s.tick(T0 + 550);
+    push(&mut s, id_a, T0 + 550, 11.0, 2_000, 1).unwrap();
+    push(&mut s, id_a, T0 + 560, 12.0, 2_300, 1).unwrap();
+    let raw_a = s.query_series(id_a, &[], T0 + 540, T0 + 570, 100, Some(0), T0 + 560).unwrap();
+    assert_eq!(raw_a.t, vec![T0 + 550, T0 + 560]);
+    assert!(raw_a.cols[1].v[0].is_nan());
+    assert_eq!(raw_a.cols[1].v[1], 30.0);
+}
+
+#[test]
+fn live_migration_host_change_resets_counter_baseline_without_spike() {
+    // OT-S23: When `vm/<uuid>` migrates from host n1 to host n2 and re-registers with new `host` / `attr("host")`,
+    // `refresh_existing_object` must reset `o.ctr` so cross-host counter jumps do not produce a bogus rate spike!
+    let dir = tmpdir("ots23-migrate-ctr");
+    let mut cfg = StoreCfg::default();
+    cfg.min_free_bytes = 0;
+    let mut s = Store::open(&dir, cfg, T0).unwrap();
+    let id = s
+        .register("vm/mig-1", &schema(), 10, 0, &[("host".to_string(), "n1".to_string())], "lictor", "n1", T0)
+        .unwrap();
+
+    push(&mut s, id, T0, 15.0, 10_000, 1).unwrap();
+    push(&mut s, id, T0 + 10, 16.0, 11_000, 1).unwrap(); // rate = 100 B/s on n1
+
+    // Same host re-registration preserves continuous counter baseline
+    s.register("vm/mig-1", &schema(), 10, 0, &[("host".to_string(), "n1".to_string())], "lictor", "n1", T0 + 15)
+        .unwrap();
+    push(&mut s, id, T0 + 20, 17.0, 12_000, 1).unwrap(); // rate = 100 B/s still intact!
+
+    // Live migration cutover to host `n2` where destination QEMU counter starts at a completely different value
+    let same_id = s
+        .register("vm/mig-1", &schema(), 10, 0, &[("host".to_string(), "n2".to_string())], "lictor", "n2", T0 + 25)
+        .unwrap();
+    assert_eq!(same_id, id);
+    push(&mut s, id, T0 + 30, 18.0, 9_000_000, 1).unwrap(); // cutover point -> must be NaN, NOT ~898,800 B/s spike!
+    push(&mut s, id, T0 + 40, 19.0, 9_001_500, 1).unwrap(); // steady rate on n2 -> 150 B/s
+
+    let raw = s.query_series(id, &["bytes".to_string()], T0, T0 + 45, 100, Some(0), T0 + 45).unwrap();
+    assert_eq!(raw.t, vec![T0, T0 + 10, T0 + 20, T0 + 30, T0 + 40]);
+    assert!(raw.cols[0].v[0].is_nan());
+    assert_eq!(raw.cols[0].v[1], 100.0);
+    assert_eq!(raw.cols[0].v[2], 100.0);
+    assert!(raw.cols[0].v[3].is_nan(), "cutover point after host change must reset counter delta baseline");
+    assert_eq!(raw.cols[0].v[4], 150.0);
+    assert_eq!(s.stats().bursts, 0, "migration counter cutover must not trigger a false burst");
+}
+
+#[test]
+fn seal_failure_records_internal_event_and_skips_head_of_line() {
+    // OT-S16: Store::finish_seal must emit a `seal.error` internal event when a seal job fails.
+    let dir = tmpdir("ots16-store-event");
+    let mut cfg = StoreCfg::default();
+    cfg.min_free_bytes = 0;
+    cfg.flush_interval = 10;
+    cfg.max_skew = 10;
+    let mut s = Store::open(&dir, cfg, T0).unwrap();
+    let id = reg(&mut s, "vm/seal-err", T0);
+    push(&mut s, id, T0, 1.0, 100, 1).unwrap();
+    s.flush_all(false, T0 + 10).unwrap();
+
+    let due_now = T0 + 1200;
+    let job = s.next_seal(due_now).expect("raw window should be due for sealing");
+    let aborted = job.abort(std::io::Error::other("simulated disk read error"));
+    assert!(s.finish_seal(aborted).is_err());
+    assert!(s.next_seal(due_now + 5).is_none(), "failed window must be backed off on next 5s tick");
+
+    let evs = s.query_events(0, i64::MAX, None, 100).unwrap();
+    assert!(
+        evs.iter().any(|e| e.code == "seal.error" && e.text.contains("simulated disk read error")),
+        "expected seal.error internal event, got {:?}",
+        evs.iter().map(|e| (&e.code, &e.text)).collect::<Vec<_>>()
+    );
+}
+
+
 

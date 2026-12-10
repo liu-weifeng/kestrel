@@ -46,13 +46,14 @@ fn handle_data_frame(
     rows: &[kestrel_proto::Row],
     now: u32,
     out: &mut Vec<u8>,
-) {
+) -> Result<(), String> {
     if seq <= st.recv_seq {
-        return;
+        return Ok(());
     }
     // RV-37(3)：对同一 DATA 帧里的所有不同未知/已退役对象编号逐一返回 UNKNOWN_OBJECT，使多对象恢复一轮完成。
     let mut unknown_oids: HashSet<u32> = HashSet::new();
     let mut told_rejected = false;
+    let mut transient_err: Option<String> = None;
     for r in rows {
         let id = match st.objects.get(&r.oid) {
             Some(id) => *id,
@@ -72,27 +73,48 @@ fn handle_data_frame(
                     error(out, errcode::UNKNOWN_OBJECT, r.oid, "object is retired; register it again");
                 }
             }
-            Err(PushError::OutOfRange) | Err(PushError::BadRow) => {
+            Err(PushError::OutOfRange) => {
+                // OT-S05（§3.3）：时间越界拒收限频告警，避免静默丢数无迹可寻。
+                log_rl!(
+                    crate::log::Level::Warn,
+                    "ingest {}@{}: row ts_ms={} out of range for oid={} (now={}s, max_skew={}s)",
+                    st.source,
+                    st.host,
+                    r.ts_ms,
+                    r.oid,
+                    now,
+                    store.cfg().max_skew
+                );
                 if !told_rejected {
                     told_rejected = true;
-                    error(out, errcode::ROW_REJECTED, r.oid, "row rejected: timestamp out of range or malformed");
+                    error(out, errcode::ROW_REJECTED, r.oid, "row rejected: timestamp out of range");
+                }
+            }
+            Err(PushError::BadRow) => {
+                if !told_rejected {
+                    told_rejected = true;
+                    error(out, errcode::ROW_REJECTED, r.oid, "row rejected: malformed field mask or values");
                 }
             }
             Err(PushError::StoreFull) => {
-                if !told_rejected {
-                    told_rejected = true;
-                    error(out, errcode::INTERNAL, r.oid, "store full: disk quota or free space floor reached");
-                }
+                // OT-S17（§3.3 / S-4）：瞬态存储故障绝不推进 recv_seq，回 INTERNAL 后断开连接触发 SDK 重连重发。
+                error(out, errcode::INTERNAL, r.oid, "store full: disk quota or free space floor reached");
+                transient_err = Some("transient store full during data ingest".to_string());
+                break;
             }
             Err(PushError::Io(e)) => {
-                if !told_rejected {
-                    told_rejected = true;
-                    error(out, errcode::INTERNAL, r.oid, &format!("io error: {}", e));
-                }
+                let msg = format!("io error: {}", e);
+                error(out, errcode::INTERNAL, r.oid, &msg);
+                transient_err = Some(msg);
+                break;
             }
         }
     }
+    if let Some(err) = transient_err {
+        return Err(err);
+    }
     st.recv_seq = seq;
+    Ok(())
 }
 
 /// 处理一帧。回给对端的帧追加到 `out`。
@@ -176,15 +198,26 @@ pub fn handle(
             }
         }
         Frame::Data { seq, rows } => {
-            handle_data_frame(store, st, seq, &rows, now, out);
+            handle_data_frame(store, st, seq, &rows, now, out)?;
         }
         Frame::Event { seq, oid, ts_ms, severity, code, text } => {
             if seq <= st.recv_seq {
                 return Ok(());
             }
             let id = if oid == OID_NONE { None } else { st.objects.get(&oid).copied() };
-            store.event(id, ts_ms, severity, &st.source, &code, &text, now);
-            st.recv_seq = seq;
+            match store.try_event(id, ts_ms, severity, &st.source, &code, &text, now) {
+                Ok(()) => st.recv_seq = seq,
+                Err(PushError::StoreFull) => {
+                    error(out, errcode::INTERNAL, oid, "store full: disk quota or free space floor reached");
+                    return Err("transient store full during event ingest".to_string());
+                }
+                Err(PushError::Io(e)) => {
+                    let msg = format!("io error: {}", e);
+                    error(out, errcode::INTERNAL, oid, &msg);
+                    return Err(msg);
+                }
+                Err(_) => st.recv_seq = seq,
+            }
         }
         Frame::Gone { oid } => {
             if let Some(id) = st.objects.remove(&oid) {
@@ -358,5 +391,63 @@ mod tests {
             })
             .collect();
         assert_eq!(refs, vec![10, 20, 30], "all distinct unknown/retired oids must be reported in 1 round");
+    }
+
+    #[test]
+    fn transient_store_full_does_not_advance_recv_seq_and_replays_cleanly() {
+        // OT-S17 (S-4): Transient StoreFull / Io during DATA or EVENT ingest MUST NOT advance
+        // `st.recv_seq` / `sess.recv_seq`, must reply `INTERNAL` and signal connection close so the SDK
+        // keeps unacked frames and replays them on reconnect once free space recovers!
+        fn plenty_free(_p: &std::path::Path) -> Option<u64> {
+            Some(10 << 30)
+        }
+        fn disk_full(_p: &std::path::Path) -> Option<u64> {
+            Some(0)
+        }
+
+        let mut rig = Rig::new("ots17-no-false-ack");
+        rig.store.set_free_space_fn(plenty_free, T0);
+        let mut st = IngestState::default();
+        rig.feed(&mut st, hello(88), T0);
+        rig.feed(&mut st, schema(), T0);
+        rig.feed(&mut st, object(1), T0);
+        assert!(rig.feed(&mut st, data(1, 1, T0, 10.0), T0).1.is_empty());
+        assert_eq!(st.recv_seq, 1);
+        assert_eq!(rig.sessions[&88].recv_seq, 1);
+
+        // Simulate external ENOSPC (`min_free_bytes` floor breached) on seq=2
+        rig.store.set_free_space_fn(disk_full, T0 + 10);
+        let (close, replies) = rig.feed(&mut st, data(2, 1, T0 + 10, 20.0), T0 + 10);
+        assert!(close, "transient StoreFull must close connection to force SDK replay");
+        assert!(matches!(replies.first(), Some(Frame::Error { code: errcode::INTERNAL, .. })));
+        assert_eq!(st.recv_seq, 1, "st.recv_seq must NOT advance on StoreFull");
+        assert_eq!(rig.sessions[&88].recv_seq, 1, "session recv_seq must NOT advance on StoreFull");
+
+        // Permanent bad-row / out-of-range rejections DO advance recv_seq without closing connection
+        rig.store.set_free_space_fn(plenty_free, T0 + 15);
+        let mut st_perm = IngestState::default();
+        rig.feed(&mut st_perm, hello(99), T0 + 15);
+        rig.feed(&mut st_perm, schema(), T0 + 15);
+        rig.feed(&mut st_perm, object(1), T0 + 15);
+        let (close_oor, replies_oor) = rig.feed(&mut st_perm, data(1, 1, T0 + 5000, 99.0), T0 + 15);
+        assert!(!close_oor);
+        assert!(matches!(replies_oor.first(), Some(Frame::Error { code: errcode::ROW_REJECTED, .. })));
+        assert_eq!(st_perm.recv_seq, 1);
+        assert_eq!(rig.store.stats().rows_out_of_range, 1);
+
+        // Session 88 reconnects and replays seq=2: accepted and persisted!
+        let mut st_reconn = IngestState::default();
+        rig.feed(&mut st_reconn, hello(88), T0 + 20);
+        assert_eq!(st_reconn.recv_seq, 1);
+        rig.feed(&mut st_reconn, schema(), T0 + 20);
+        rig.feed(&mut st_reconn, object(1), T0 + 20);
+        let (close2, replies2) = rig.feed(&mut st_reconn, data(2, 1, T0 + 10, 20.0), T0 + 20);
+        assert!(!close2);
+        assert!(replies2.is_empty());
+        assert_eq!(rig.sessions[&88].recv_seq, 2);
+        let id = rig.store.id_of("vm/1").unwrap();
+        let series = rig.store.query_series(id, &[], T0, T0 + 20, 100, Some(0), T0 + 20).unwrap();
+        assert_eq!(series.t, vec![T0, T0 + 10]);
+        assert_eq!(series.cols[0].v, vec![10.0, 20.0]);
     }
 }

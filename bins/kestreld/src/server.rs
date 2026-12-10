@@ -985,11 +985,15 @@ mod tests {
         // 此时窗口日志处于 sealing=true，再取一次应为 None
         assert!(store.next_seal(due).is_none());
 
-        // 发送失败后立即调 abort + finish_seal：日志必须被解冻，下一轮仍可重试！
+        // 发送失败后立即调 abort + finish_seal：日志必须被解冻，退避 10s（OT-S16）后仍可重试！
         if let Err(mpsc::SendError(job)) = tx.send(job) {
             let _ = store.finish_seal(job.abort(io::Error::other("seal thread disconnected")));
         }
-        assert!(store.next_seal(due).is_some(), "expected log.sealing to be unfrozen after abort");
+        assert!(store.next_seal(due).is_none(), "failed window should enter 10s backoff");
+        assert!(
+            store.next_seal(due + 10).is_some(),
+            "expected log.sealing to be unfrozen and retryable after backoff"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

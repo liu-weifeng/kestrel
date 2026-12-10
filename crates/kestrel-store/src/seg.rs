@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -25,6 +25,18 @@ const TRAILER: usize = 32;
 const WBUF_MAX: usize = 1 << 20;
 pub const MAX_WBUF_BYTES: usize = 4 << 20;
 pub const MAX_TOTAL_WBUF_BYTES: usize = 64 << 20;
+const SEAL_BACKOFF_FIRST_SECS: u32 = 10;
+const SEAL_BACKOFF_BASE_SECS: u32 = 30;
+const SEAL_BACKOFF_MAX_SHIFT: u32 = 7;
+
+fn seal_backoff_secs(failures: u32) -> u32 {
+    if failures <= 1 {
+        SEAL_BACKOFF_FIRST_SECS
+    } else {
+        let shift = (failures - 1).min(SEAL_BACKOFF_MAX_SHIFT);
+        SEAL_BACKOFF_BASE_SECS.saturating_mul(1u32 << shift)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TierSpec {
@@ -55,6 +67,9 @@ struct Win {
     has_seg: bool,
     /// RV-34：旧 `.seg` 损坏已重命名为 `.seg.corrupt` 隔离，跳过重封存以免阻塞其它健康窗口。
     seal_quarantined: bool,
+    /// OT-S16：连续封存失败次数与退避截止时间戳（§5.3），防止单个失败窗口队头阻塞其它健康窗口与层。
+    seal_failures: u32,
+    seal_retry_after: u32,
     logs: Vec<ActiveLog>,
 }
 
@@ -85,6 +100,7 @@ pub struct SegStats {
 pub struct SealJob {
     tier: usize,
     key: (u32, u32),
+    started_at: u32,
     path: PathBuf,
     has_old: bool,
     logs: Vec<(PathBuf, File, HashMap<u64, Vec<BlockRef>>)>,
@@ -95,12 +111,31 @@ pub struct SealJob {
 pub struct SealDone {
     tier: usize,
     key: (u32, u32),
+    started_at: u32,
     logs: Vec<PathBuf>,
     old_seg_bytes: u64,
     corrupt_old_seg: bool,
     pub bytes: u64,
     pub elapsed_ms: u64,
     pub result: io::Result<()>,
+}
+
+impl SealDone {
+    pub(crate) fn tier_index(&self) -> usize {
+        self.tier
+    }
+
+    pub(crate) fn window(&self) -> (u32, u32) {
+        self.key
+    }
+
+    pub(crate) fn started_at(&self) -> u32 {
+        self.started_at
+    }
+
+    pub(crate) fn is_corrupt_old_seg(&self) -> bool {
+        self.corrupt_old_seg
+    }
 }
 
 enum ReadPart {
@@ -163,6 +198,7 @@ impl SealJob {
         SealDone {
             tier: self.tier,
             key: self.key,
+            started_at: self.started_at,
             logs: self.logs.into_iter().map(|l| l.0).collect(),
             old_seg_bytes: 0,
             corrupt_old_seg: false,
@@ -198,6 +234,7 @@ impl SealJob {
         SealDone {
             tier: self.tier,
             key: self.key,
+            started_at: self.started_at,
             logs: self.logs.into_iter().map(|l| l.0).collect(),
             old_seg_bytes,
             corrupt_old_seg,
@@ -410,6 +447,62 @@ impl Rows {
     }
 }
 
+/// 校验 `pos`（8 字节对齐）处是否是一个魔数、行长与 CRC 均合法的完整块（OT-S12，§5.1）。
+fn verify_block_at(file: &File, total: u64, pos: u64, body: &mut Vec<u8>) -> Option<(u64, u32)> {
+    if pos % 8 != 0 || total.saturating_sub(pos) < BLK_HDR as u64 {
+        return None;
+    }
+    let mut hdr = [0u8; BLK_HDR];
+    file.read_exact_at(&mut hdr, pos).ok()?;
+    if u32_at(&hdr, 0) != BLK_MAGIC {
+        return None;
+    }
+    let row_size = u32_at(&hdr, 12) as usize;
+    let rows_len = u32_at(&hdr, 4) as usize;
+    if row_size < 4 || rows_len < row_size || rows_len % row_size != 0 {
+        return None;
+    }
+    let padded = pad8(rows_len);
+    if (padded as u64) > total - pos - (BLK_HDR as u64) {
+        return None;
+    }
+    body.resize(padded, 0);
+    file.read_exact_at(body, pos + BLK_HDR as u64).ok()?;
+    if block_crc(&hdr[12..24], &body[..rows_len]) != u32_at(&hdr, 8) {
+        return None;
+    }
+    Some((u64_at(&hdr, 16), (BLK_HDR + padded) as u32))
+}
+
+/// 从 `from`（8 字节对齐）向后分块扫描下一个合法块起点（OT-S12，§5.1）。
+fn find_next_valid_block(file: &File, total: u64, from: u64, body: &mut Vec<u8>) -> Option<u64> {
+    const CHUNK: usize = 64 * 1024;
+    let mut scan_buf = vec![0u8; CHUNK];
+    let mut base = (from + 7) & !7;
+    while total.saturating_sub(base) >= BLK_HDR as u64 {
+        let to_read = (total - base).min(CHUNK as u64) as usize;
+        if file.read_exact_at(&mut scan_buf[..to_read], base).is_err() {
+            return None;
+        }
+        let mut rel = 0usize;
+        while rel + 4 <= to_read {
+            let q = base + rel as u64;
+            if total.saturating_sub(q) < BLK_HDR as u64 {
+                return None;
+            }
+            if u32_at(&scan_buf, rel) == BLK_MAGIC && verify_block_at(file, total, q, body).is_some() {
+                return Some(q);
+            }
+            rel += 8;
+        }
+        base += (to_read & !7) as u64;
+        if to_read < 8 {
+            break;
+        }
+    }
+    None
+}
+
 impl ActiveLog {
     fn create(path: PathBuf, now: u32) -> io::Result<ActiveLog> {
         let file = OpenOptions::new().read(true).append(true).create_new(true).open(&path)?;
@@ -422,33 +515,58 @@ impl ActiveLog {
         let mut index: HashMap<u64, Vec<BlockRef>> = HashMap::new();
         let mut r = BufReader::with_capacity(1 << 20, &file);
         let mut pos = 0u64;
+        let mut last_valid_end = 0u64;
+        let mut corrupt_spans = 0usize;
+        let mut corrupt_bytes = 0u64;
         let mut hdr = [0u8; BLK_HDR];
         let mut body = Vec::new();
         while total - pos >= BLK_HDR as u64 {
-            if r.read_exact(&mut hdr).is_err() || u32_at(&hdr, 0) != BLK_MAGIC {
-                break;
+            let mut valid_len: Option<usize> = None;
+            if r.read_exact(&mut hdr).is_ok() && u32_at(&hdr, 0) == BLK_MAGIC {
+                let row_size = u32_at(&hdr, 12) as usize;
+                let rows_len = u32_at(&hdr, 4) as usize;
+                if row_size >= 4 && rows_len >= row_size && rows_len % row_size == 0 {
+                    let padded = pad8(rows_len);
+                    if total - pos - (BLK_HDR as u64) >= padded as u64 {
+                        body.resize(padded, 0);
+                        if r.read_exact(&mut body).is_ok()
+                            && block_crc(&hdr[12..24], &body[..rows_len]) == u32_at(&hdr, 8)
+                        {
+                            valid_len = Some(BLK_HDR + padded);
+                        }
+                    }
+                }
             }
-            let rows_len = u32_at(&hdr, 4) as usize;
-            let padded = pad8(rows_len);
-            if total - pos - (BLK_HDR as u64) < padded as u64 {
-                break;
+            if let Some(len) = valid_len {
+                index.entry(u64_at(&hdr, 16)).or_default().push(BlockRef { off8: (pos / 8) as u32, len: len as u32 });
+                pos += len as u64;
+                last_valid_end = pos;
+                continue;
             }
-            body.resize(padded, 0);
-            if r.read_exact(&mut body).is_err() {
-                break;
+            match find_next_valid_block(&file, total, pos.saturating_add(8), &mut body) {
+                Some(next_pos) => {
+                    corrupt_spans += 1;
+                    corrupt_bytes += next_pos - pos;
+                    pos = next_pos;
+                    r.seek(SeekFrom::Start(pos))?;
+                }
+                None => break,
             }
-            if block_crc(&hdr[12..24], &body[..rows_len]) != u32_at(&hdr, 8) {
-                break;
-            }
-            let len = BLK_HDR + padded;
-            index.entry(u64_at(&hdr, 16)).or_default().push(BlockRef { off8: (pos / 8) as u32, len: len as u32 });
-            pos += len as u64;
         }
         drop(r);
-        if pos < total {
-            file.set_len(pos)?;
+        if corrupt_spans > 0 {
+            crate::diag::emit(crate::diag::Level::Warn, format_args!(
+                "skipped {} corrupt span(s) ({} bytes) in active log {:?}; recovered blocks up to {}",
+                corrupt_spans,
+                corrupt_bytes,
+                path,
+                last_valid_end
+            ));
         }
-        Ok(ActiveLog { path, file, disk_len: pos, wbuf: Vec::new(), created: now, index, sealing: false })
+        if last_valid_end < total {
+            file.set_len(last_valid_end)?;
+        }
+        Ok(ActiveLog { path, file, disk_len: last_valid_end, wbuf: Vec::new(), created: now, index, sealing: false })
     }
 
     fn append_block(
@@ -1061,10 +1179,13 @@ impl SegStore {
             return None;
         }
         let delay = self.seal_delay as u64;
+        let max_backoff = SEAL_BACKOFF_BASE_SECS.saturating_mul(1u32 << SEAL_BACKOFF_MAX_SHIFT);
         t.wins
             .iter()
             .find(|(k, w)| {
+                let backed_off = w.seal_retry_after > now && w.seal_retry_after <= now.saturating_add(max_backoff);
                 !w.seal_quarantined
+                    && !backed_off
                     && !w.logs.is_empty()
                     && !w.logs.iter().any(|l| l.sealing)
                     && k.0 as u64 + k.1 as u64 + delay <= now as u64
@@ -1076,13 +1197,13 @@ impl SegStore {
     pub fn next_seal(&mut self, now: u32) -> io::Result<Option<SealJob>> {
         for ti in 0..self.tiers.len() {
             if let Some(key) = self.due_in(ti, now) {
-                return self.start_seal(ti, key).map(Some);
+                return self.start_seal(ti, key, now).map(Some);
             }
         }
         Ok(None)
     }
 
-    fn start_seal(&mut self, ti: usize, key: (u32, u32)) -> io::Result<SealJob> {
+    fn start_seal(&mut self, ti: usize, key: (u32, u32), now: u32) -> io::Result<SealJob> {
         let usage = self.usage.clone();
         let t = &mut self.tiers[ti];
         let path = seg_path(&t.dir, key);
@@ -1101,6 +1222,7 @@ impl SegStore {
         Ok(SealJob {
             tier: ti,
             key,
+            started_at: now,
             path,
             has_old: win.has_seg,
             logs,
@@ -1122,6 +1244,8 @@ impl SegStore {
             Ok(()) => {
                 win.has_seg = true;
                 win.seal_quarantined = false;
+                win.seal_failures = 0;
+                win.seal_retry_after = 0;
                 win.logs.retain(|l| !done.logs.contains(&l.path));
                 self.superseded.extend(done.logs);
                 self.stats.seals += 1;
@@ -1143,6 +1267,8 @@ impl SegStore {
                     let renamed = fs::rename(&sp, &cp);
                     win.has_seg = false;
                     win.seal_quarantined = true;
+                    win.seal_failures = 0;
+                    win.seal_retry_after = 0;
                     match renamed {
                         Ok(()) => crate::diag::emit(crate::diag::Level::Error, format_args!(
                             "quarantined corrupt segment {:?} -> {:?} ({})",
@@ -1153,6 +1279,19 @@ impl SegStore {
                             sp, e, cp, re
                         )),
                     }
+                } else {
+                    win.seal_failures = win.seal_failures.saturating_add(1);
+                    let backoff = seal_backoff_secs(win.seal_failures);
+                    win.seal_retry_after = done.started_at.saturating_add(backoff);
+                    crate::diag::emit(crate::diag::Level::Error, format_args!(
+                        "seal failed for {}/{}-{} (failures={}, retry_in={}s): {}",
+                        t.spec.name,
+                        done.key.0,
+                        done.key.1,
+                        win.seal_failures,
+                        backoff,
+                        e
+                    ));
                 }
                 Err(e)
             }
@@ -1163,7 +1302,7 @@ impl SegStore {
         let mut done = self.expire(now);
         for ti in 0..self.tiers.len() {
             if let Some(key) = self.due_in(ti, now) {
-                let job = self.start_seal(ti, key)?;
+                let job = self.start_seal(ti, key, now)?;
                 self.finish_seal(job.run())?;
                 done += 1;
             }

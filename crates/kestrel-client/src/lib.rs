@@ -33,6 +33,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(15);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const CLOCK_SKEW_WARN_MS: u64 = 60_000;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -99,6 +100,8 @@ pub struct ClientStats {
     /// 服务端回过的 ERROR 帧数。
     pub server_errors: u64,
     pub last_error: String,
+    /// 最近一次 WELCOME 测得的本机减服务端时钟偏差（毫秒，正值表示本机偏快，§3.3）。
+    pub clock_skew_ms: i64,
 }
 
 struct ObjDecl {
@@ -127,6 +130,8 @@ struct State {
     dropped: u64,
     server_errors: u64,
     last_error: String,
+    clock_skew_ms: i64,
+    skew_warned: bool,
     connected: bool,
     stop: bool,
 }
@@ -265,6 +270,8 @@ impl Client {
                 dropped: 0,
                 server_errors: 0,
                 last_error: String::new(),
+                clock_skew_ms: 0,
+                skew_warned: false,
                 connected: false,
                 stop: false,
             }),
@@ -361,6 +368,7 @@ impl Client {
             acked_seq: st.acked,
             server_errors: st.server_errors,
             last_error: st.last_error.clone(),
+            clock_skew_ms: st.clock_skew_ms,
         }
     }
 
@@ -496,9 +504,9 @@ fn run_conn(inner: &Arc<Inner>) -> io::Result<()> {
     let mut rbuf: Vec<u8> = Vec::new();
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     let started = Instant::now();
-    let last_seq = loop {
+    let (server_time_ms, last_seq) = loop {
         match next_frame(&mut rbuf)? {
-            Some(Frame::Welcome { last_seq, .. }) => break last_seq,
+            Some(Frame::Welcome { server_time_ms, last_seq, .. }) => break (server_time_ms, last_seq),
             Some(Frame::Error { code, msg, .. }) => {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("server refused: {} ({})", msg, code)));
             }
@@ -514,10 +522,17 @@ fn run_conn(inner: &Arc<Inner>) -> io::Result<()> {
         read_some(&mut stream, &mut rbuf)?;
     };
 
+    let skew_ms = if server_time_ms > 0 { now_ms().saturating_sub(server_time_ms) } else { 0 };
+    let mut warn_skew = false;
     // 重新声明所有指标集和对象；之后的新声明走 ctrl。
     let mut decls = Vec::new();
     {
         let mut st = inner.lock();
+        st.clock_skew_ms = skew_ms;
+        if server_time_ms > 0 && skew_ms.unsigned_abs() >= CLOCK_SKEW_WARN_MS && !st.skew_warned {
+            st.skew_warned = true;
+            warn_skew = true;
+        }
         st.ack(last_seq);
         for (i, s) in st.schemas.iter().enumerate() {
             Frame::Schema { sid: i as u16 + 1, schema: s.clone() }.encode(&mut decls);
@@ -532,6 +547,10 @@ fn run_conn(inner: &Arc<Inner>) -> io::Result<()> {
         st.connected = true;
         st.last_error.clear();
         inner.cv.notify_all();
+    }
+    if warn_skew {
+        let msg = format!("kestrel-client: warning: local clock skew vs server is {}ms\n", skew_ms);
+        std::io::stderr().lock().write_all(msg.as_bytes()).ok();
     }
     stream.write_all(&decls)?;
 
@@ -740,10 +759,12 @@ mod tests {
         let (mut s, _) = listener.accept().unwrap();
         let mut rbuf = Vec::new();
         read_frames(&mut s, &mut rbuf, 1);
-        s.write_all(&Frame::Welcome { version: 1, server_time_ms: 0, last_seq: 0 }.to_bytes()).unwrap();
+        let srv_ts = now_ms().saturating_sub(25_000);
+        s.write_all(&Frame::Welcome { version: 1, server_time_ms: srv_ts, last_seq: 0 }.to_bytes()).unwrap();
         let f = read_frames(&mut s, &mut rbuf, 3);
         assert!(matches!(f[2], Frame::Data { seq: 1, .. }));
         assert_eq!(c.stats().queued_frames, 1);
+        assert!(c.stats().clock_skew_ms >= 20_000, "WELCOME server_time_ms must populate clock_skew_ms");
         s.write_all(&Frame::Ack { seq: 1 }.to_bytes()).unwrap();
         assert!(c.flush(Duration::from_secs(5)));
         assert_eq!(c.stats().acked_seq, 1);

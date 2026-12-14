@@ -865,5 +865,67 @@ fn seal_failure_records_internal_event_and_skips_head_of_line() {
     );
 }
 
+#[test]
+fn owner_isolation_blocks_overwrite_and_gone_and_allows_inactive_handover() {
+    // OT-S26: Owner tracking prevents cross-host overwrite (schema/interval mismatch) and cross-host GONE,
+    // and enforces inactive-only handover for migratable VM / Petrel objects with counter baseline reset.
+    let dir = tmpdir("ots26-owner");
+    let mut cfg = StoreCfg::default();
+    cfg.min_free_bytes = 0;
+    cfg.startup_grace = 0;
+    let mut s = Store::open(&dir, cfg, T0).unwrap();
+
+    let id = s
+        .register_as("vm/iso-1", &schema(), 10, 30, &[], "lictor", "n1", "host-a", true, T0)
+        .unwrap();
+    assert_eq!(s.object(id).unwrap().owner, "host-a");
+    push(&mut s, id, T0, 10.0, 10_000, 1).unwrap();
+    push(&mut s, id, T0 + 10, 11.0, 11_000, 1).unwrap();
+
+    // Cross-host overwrite with different schema MUST fail with Forbidden and NOT retire host-a's object
+    let other_schema = Schema::new("vm.evil", vec![FieldDef::gauge("cpu", "%")]);
+    let err = s.register_as("vm/iso-1", &other_schema, 10, 30, &[], "lictor", "n2", "host-b", true, T0 + 12);
+    assert!(matches!(err, Err(StoreError::Forbidden(_))));
+    assert_eq!(s.id_of("vm/iso-1"), Some(id));
+    assert_eq!(s.object(id).unwrap().state, ObjState::Live);
+    assert_eq!(s.object(id).unwrap().owner, "host-a");
+
+    // Cross-host overwrite with different interval MUST also fail with Forbidden
+    let err = s.register_as("vm/iso-1", &schema(), 20, 60, &[], "lictor", "n2", "host-b", true, T0 + 12);
+    assert!(matches!(err, Err(StoreError::Forbidden(_))));
+    assert_eq!(s.object(id).unwrap().owner, "host-a");
+
+    // Cross-host GONE MUST fail with Forbidden and NOT retire host-a's object
+    assert!(matches!(s.gone_as(id, "host-b", T0 + 12), Err(StoreError::Forbidden(_))));
+    assert_eq!(s.object(id).unwrap().state, ObjState::Live);
+    assert_eq!(s.id_of("vm/iso-1"), Some(id));
+
+    // Same schema/interval while host-a is actively pushing (T0+15 - last_data(T0+10) = 5 < 10): REJECTED
+    let err = s.register_as("vm/iso-1", &schema(), 10, 30, &[], "lictor", "n2", "host-b", true, T0 + 15);
+    assert!(matches!(err, Err(StoreError::Forbidden(_))));
+    assert_eq!(s.object(id).unwrap().owner, "host-a");
+
+    // Once host-a has been inactive for >= interval.max(10) (T0+20 - T0+10 = 10 >= 10): handover ALLOWED!
+    let handed = s
+        .register_as("vm/iso-1", &schema(), 10, 30, &[], "lictor", "n2", "host-b", true, T0 + 20)
+        .unwrap();
+    assert_eq!(handed, id);
+    assert_eq!(s.object(id).unwrap().owner, "host-b");
+
+    // Counter baseline must have been reset on handover (no false rate spike)
+    push(&mut s, id, T0 + 20, 12.0, 9_000_000, 1).unwrap();
+    push(&mut s, id, T0 + 30, 13.0, 9_002_000, 1).unwrap();
+    let raw = s.query_series(id, &["bytes".to_string()], T0, T0 + 35, 100, Some(0), T0 + 35).unwrap();
+    assert!(raw.cols[0].v[2].is_nan(), "handover point must reset counter baseline");
+    assert_eq!(raw.cols[0].v[3], 200.0);
+
+    // Now host-a can no longer GONE the migrated VM, while host-b CAN
+    assert!(matches!(s.gone_as(id, "host-a", T0 + 32), Err(StoreError::Forbidden(_))));
+    assert_eq!(s.object(id).unwrap().state, ObjState::Live);
+    s.gone_as(id, "host-b", T0 + 35).unwrap();
+    assert_eq!(s.object(id).unwrap().state, ObjState::Retired);
+}
+
+
 
 

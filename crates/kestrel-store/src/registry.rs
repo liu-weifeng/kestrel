@@ -1,7 +1,7 @@
 //! 对象注册表（设计 §4）：`registry.log`，追加写，启动时读完后重写一遍压缩。
 //!
 //! 记录：`u32 体长 | u32 体校验 | 体`，体的第一个字节是类型：
-//! 1 = 对象的完整元数据（同 id 以最后一条为准），2 = 删除（后跟 u64 id）。
+//! 1 = 对象的完整元数据（旧格式，无 owner），2 = 删除（后跟 u64 id），3 = 带 owner 的完整元数据（v2，OT-S26）。
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -17,6 +17,7 @@ use crate::types::DiskUsage;
 
 const REC_PUT: u8 = 1;
 const REC_DEL: u8 = 2;
+const REC_PUT_V2: u8 = 3;
 const MAX_REG_RECORD: usize = 16 << 20;
 const CORRUPT_ID_BUMP_MIN: u64 = 1024;
 
@@ -57,6 +58,8 @@ pub struct ObjMeta {
     pub attrs: Vec<(String, String)>,
     pub source: String,
     pub host: String,
+    /// 认证主体归属（OT-S26）：空串表示旧记录或兼容模式，非空为认证后的 host_id。
+    pub owner: String,
     pub created: u32,
     pub state: ObjState,
     pub state_since: u32,
@@ -77,7 +80,7 @@ impl ObjMeta {
     }
 
     fn encode(&self, w: &mut Wr) {
-        w.u8(REC_PUT);
+        w.u8(REC_PUT_V2);
         w.u64(self.id);
         w.str(&self.key);
         self.schema.encode(w);
@@ -93,10 +96,11 @@ impl ObjMeta {
         w.u32(self.created);
         w.u8(self.state as u8);
         w.u32(self.state_since);
+        w.str(&self.owner);
     }
 
-    /// `r` 已经读过类型字节。
-    fn decode(r: &mut Rd) -> Option<ObjMeta> {
+    /// `r` 已经读过类型字节。`with_owner = false` 解码旧版 `REC_PUT = 1`（`owner = ""`）。
+    fn decode(r: &mut Rd, with_owner: bool) -> Option<ObjMeta> {
         let id = r.u64().ok()?;
         let key = r.str().ok()?;
         let schema = Schema::decode(r).ok()?;
@@ -114,6 +118,7 @@ impl ObjMeta {
         let created = r.u32().ok()?;
         let state = ObjState::from_u8(r.u8().ok()?)?;
         let state_since = r.u32().ok()?;
+        let owner = if with_owner { r.str().ok()? } else { String::new() };
         Some(ObjMeta {
             id,
             key,
@@ -123,6 +128,7 @@ impl ObjMeta {
             attrs,
             source,
             host,
+            owner,
             created,
             state,
             state_since,
@@ -168,7 +174,14 @@ fn parse_record_at(data: &[u8], p: usize) -> Option<(usize, DecodedRec)> {
     let mut r = Rd::new(body);
     match r.u8().ok()? {
         REC_PUT => {
-            let m = ObjMeta::decode(&mut r)?;
+            let m = ObjMeta::decode(&mut r, false)?;
+            if r.remaining() != 0 || m.id == 0 || m.key.is_empty() || !m.key.contains('/') || m.schema.validate().is_err() {
+                return None;
+            }
+            Some((8 + len, DecodedRec::Put(m)))
+        }
+        REC_PUT_V2 => {
+            let m = ObjMeta::decode(&mut r, true)?;
             if r.remaining() != 0 || m.id == 0 || m.key.is_empty() || !m.key.contains('/') || m.schema.validate().is_err() {
                 return None;
             }
@@ -563,6 +576,7 @@ mod tests {
             attrs: vec![("host".into(), "n1".into())],
             source: "t".into(),
             host: "n1".into(),
+            owner: String::new(),
             created: 100,
             state: ObjState::Live,
             state_since: 100,
@@ -640,5 +654,54 @@ mod tests {
         // next_id must be conservatively bumped well past 3 so old IDs (including #2) are never reused!
         let next = r.alloc_id();
         assert!(next > 1000, "expected conservative next_id bump, got {}", next);
+    }
+
+    #[test]
+    fn owner_persists_via_rec_put_v2_and_decodes_legacy_rec_put() {
+        let dir = tmpdir("registry-v2");
+        let path = dir.join("registry.log");
+        // Write a legacy REC_PUT (type 1) record without owner field
+        let legacy = meta(1, "vm/legacy");
+        let mut legacy_body = Vec::new();
+        {
+            let mut w = Wr::new(&mut legacy_body);
+            w.u8(REC_PUT);
+            w.u64(legacy.id);
+            w.str(&legacy.key);
+            legacy.schema.encode(&mut w);
+            w.u32(legacy.interval);
+            w.u32(legacy.ttl);
+            w.u16(legacy.attrs.len() as u16);
+            for (k, v) in &legacy.attrs {
+                w.str(k);
+                w.str(v);
+            }
+            w.str(&legacy.source);
+            w.str(&legacy.host);
+            w.u32(legacy.created);
+            w.u8(legacy.state as u8);
+            w.u32(legacy.state_since);
+        }
+        // Append a v2 REC_PUT_V2 (type 3) record with owner = "mid-a"
+        let mut owned = meta(2, "host/mid-a");
+        owned.owner = "mid-a".into();
+        let mut owned_body = Vec::new();
+        owned.encode(&mut Wr::new(&mut owned_body));
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&frame(&legacy_body));
+        raw.extend_from_slice(&frame(&owned_body));
+        fs::write(&path, &raw).unwrap();
+
+        let r = Registry::open(&path, 500).unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.get(1).unwrap().owner, "");
+        assert_eq!(r.get(2).unwrap().owner, "mid-a");
+        drop(r);
+
+        // After compaction rewrite, both records survive reload with exact owners
+        let r2 = Registry::open(&path, 600).unwrap();
+        assert_eq!(r2.get(1).unwrap().owner, "");
+        assert_eq!(r2.get(2).unwrap().owner, "mid-a");
     }
 }

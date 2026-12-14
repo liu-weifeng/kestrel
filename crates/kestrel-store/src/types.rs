@@ -341,6 +341,7 @@ impl StoreCfg {
 #[derive(Debug)]
 pub enum StoreError {
     Invalid(String),
+    Forbidden(String),
     NotFound,
     StoreFull,
     Io(io::Error),
@@ -356,6 +357,7 @@ impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoreError::Invalid(s) => write!(f, "invalid: {}", s),
+            StoreError::Forbidden(s) => write!(f, "forbidden: {}", s),
             StoreError::NotFound => write!(f, "not found"),
             StoreError::StoreFull => write!(f, "store full: disk quota or free space floor reached"),
             StoreError::Io(e) => write!(f, "io: {}", e),

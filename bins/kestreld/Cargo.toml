@@ -15,3 +15,10 @@ path = "src/main.rs"
 kestrel-proto = { workspace = true }
 kestrel-store = { workspace = true }
 libc = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+pem = { workspace = true }
+
+[dev-dependencies]
+kestrel-client = { workspace = true }
+sha2 = { workspace = true }

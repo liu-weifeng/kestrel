@@ -142,6 +142,7 @@ pub fn response(status: u16, body: &str) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         503 => "Service Unavailable",
         507 => "Insufficient Storage",
@@ -166,6 +167,7 @@ fn store_fail(e: StoreError) -> Vec<u8> {
     match e {
         StoreError::NotFound => fail(404, "not found"),
         StoreError::Invalid(m) => fail(400, &m),
+        StoreError::Forbidden(m) => fail(403, &m),
         StoreError::StoreFull => fail(507, "store full: disk quota or free space floor reached"),
         StoreError::Io(e) => fail(500, &e.to_string()),
     }
@@ -246,6 +248,7 @@ fn objects(store: &Store, req: &Request) -> Vec<u8> {
             ("ttl", json::int(m.ttl)),
             ("source", json::s(&m.source)),
             ("host", json::s(&m.host)),
+            ("owner", json::s(&m.owner)),
             ("created", json::int(m.created)),
             ("last_data", json::int(m.last_data)),
             ("attrs", json::obj(&attrs)),

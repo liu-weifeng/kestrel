@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use kestrel_proto::{severity, FieldDef, Kind, Schema};
 use kestrel_proto::{errcode, split_frame, Frame, Row, OID_NONE, PROTO_VERSION};
+use sha2::Digest;
 
 /// 一个 DATA 帧里最多放多少行（保证不超过帧长上限）。
 const ROWS_PER_FRAME: usize = 1000;
@@ -48,6 +49,10 @@ pub struct Options {
     /// 要装得下服务端一个落盘周期（默认 120 秒）再加同步时间的数据，每行约 `20 + 8 × 字段数` 字节；
     /// 一个进程推上千个对象时要调大。
     pub max_buffer: usize,
+    /// 是否启用 TLS 连接服务端（OT-S26）。
+    pub tls: bool,
+    /// 可选服务端叶证书 SHA-256 DER 指纹固定，格式 `sha256:<64-hex>`（恒定时间校验）。
+    pub tls_fingerprint: Option<String>,
 }
 
 impl Options {
@@ -58,6 +63,8 @@ impl Options {
             host: String::new(),
             token: String::new(),
             max_buffer: 4 << 20,
+            tls: false,
+            tls_fingerprint: None,
         }
     }
 }
@@ -445,8 +452,204 @@ fn to_io<E: std::fmt::Display>(e: E) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
 
+#[inline(never)]
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff: u8 = 0;
+    for i in 0..32 {
+        diff |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn hex_nibble(b: u8) -> io::Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid hex digit in tls_fingerprint")),
+    }
+}
+
+fn parse_sha256_pin(pin: &str) -> io::Result<[u8; 32]> {
+    let s = pin.trim();
+    let rest = s
+        .strip_prefix("sha256:")
+        .or_else(|| s.strip_prefix("SHA256:"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "tls_fingerprint must start with 'sha256:'"))?;
+    let hex: String = rest.chars().filter(|c| *c != ':').collect();
+    if hex.len() != 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tls_fingerprint must be sha256:<64-hex>",
+        ));
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[2 * i])?;
+        let lo = hex_nibble(bytes[2 * i + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+struct PinnedFingerprintVerifier {
+    expected: [u8; 32],
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedFingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let digest = sha2::Sha256::digest(end_entity.as_ref());
+        let mut actual = [0u8; 32];
+        actual.copy_from_slice(digest.as_slice());
+        if ct_eq_32(&actual, &self.expected) {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "server certificate SHA-256 fingerprint mismatch".to_string(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn build_tls_client_config(fingerprint: Option<&str>) -> io::Result<Arc<rustls::ClientConfig>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    if let Some(pin) = fingerprint {
+        let expected = parse_sha256_pin(pin)?;
+        let verifier = Arc::new(PinnedFingerprintVerifier {
+            expected,
+            provider: Arc::clone(&provider),
+        });
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(to_io)?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        return Ok(Arc::new(cfg));
+    }
+
+    let mut roots = rustls::RootCertStore::empty();
+    for ca_path in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+    ] {
+        if let Ok(bytes) = std::fs::read(ca_path) {
+            if let Ok(blocks) = pem::parse_many(&bytes) {
+                for p in blocks {
+                    if p.tag() == "CERTIFICATE" {
+                        let _ = roots.add(rustls::pki_types::CertificateDer::from(p.into_contents()));
+                    }
+                }
+            }
+            if !roots.is_empty() {
+                break;
+            }
+        }
+    }
+    if roots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "TLS enabled without tls_fingerprint and no system CA certificates found",
+        ));
+    }
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(to_io)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+fn extract_host(addr: &str) -> &str {
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some((h, _)) = rest.split_once(']') {
+            return h;
+        }
+    }
+    match addr.rsplit_once(':') {
+        Some((h, _)) if !h.is_empty() => h,
+        _ => addr,
+    }
+}
+
+enum ClientStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl ClientStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            ClientStream::Plain(s) => s.set_read_timeout(dur),
+            ClientStream::Tls(s) => s.sock.set_read_timeout(dur),
+        }
+    }
+
+    fn write_all_flush(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            ClientStream::Plain(s) => s.write_all(buf),
+            ClientStream::Tls(s) => {
+                s.write_all(buf)?;
+                s.flush()
+            }
+        }
+    }
+}
+
+impl Read for ClientStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            ClientStream::Plain(s) => s.read(buf),
+            ClientStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
 /// 读一次。`Ok(true)`：读到了数据；`Ok(false)`：超时，没有数据。
-fn read_some(stream: &mut TcpStream, rbuf: &mut Vec<u8>) -> io::Result<bool> {
+fn read_some<R: Read>(stream: &mut R, rbuf: &mut Vec<u8>) -> io::Result<bool> {
     let mut buf = [0u8; 4096];
     match stream.read(&mut buf) {
         Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed by server")),
@@ -487,10 +690,35 @@ fn connect(addr: &str) -> io::Result<TcpStream> {
     Err(last)
 }
 
+fn open_stream(inner: &Inner) -> io::Result<ClientStream> {
+    let mut tcp = connect(&inner.opts.addr)?;
+    tcp.set_nodelay(true).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    let use_tls = inner.opts.tls || inner.opts.tls_fingerprint.is_some();
+    if !use_tls {
+        return Ok(ClientStream::Plain(tcp));
+    }
+    let tls_cfg = build_tls_client_config(inner.opts.tls_fingerprint.as_deref())?;
+    let host = extract_host(&inner.opts.addr);
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .or_else(|_| rustls::pki_types::ServerName::try_from("localhost".to_string()))
+        .map_err(to_io)?;
+    tcp.set_read_timeout(Some(WELCOME_TIMEOUT))?;
+    tcp.set_write_timeout(Some(WELCOME_TIMEOUT))?;
+    let mut conn = rustls::ClientConnection::new(tls_cfg, server_name).map_err(to_io)?;
+    while conn.is_handshaking() {
+        match conn.complete_io(&mut tcp) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(ClientStream::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))))
+}
+
 /// 一次连接的全过程。`Ok(())`：被要求停止；`Err`：连接断了，调用方退避后重连。
 fn run_conn(inner: &Arc<Inner>) -> io::Result<()> {
-    let mut stream = connect(&inner.opts.addr)?;
-    let _ = stream.set_nodelay(true);
+    let mut stream = open_stream(inner)?;
     let hello = Frame::Hello {
         version: PROTO_VERSION,
         source: inner.opts.source.clone(),
@@ -498,7 +726,7 @@ fn run_conn(inner: &Arc<Inner>) -> io::Result<()> {
         session: inner.session,
         token: inner.opts.token.clone(),
     };
-    stream.write_all(&hello.to_bytes())?;
+    stream.write_all_flush(&hello.to_bytes())?;
 
     // 等 WELCOME。
     let mut rbuf: Vec<u8> = Vec::new();
@@ -552,7 +780,7 @@ fn run_conn(inner: &Arc<Inner>) -> io::Result<()> {
         let msg = format!("kestrel-client: warning: local clock skew vs server is {}ms\n", skew_ms);
         std::io::stderr().lock().write_all(msg.as_bytes()).ok();
     }
-    stream.write_all(&decls)?;
+    stream.write_all_flush(&decls)?;
 
     // 没确认的全部重发。
     let mut sent_upto = inner.lock().acked;
@@ -594,10 +822,10 @@ fn run_conn(inner: &Arc<Inner>) -> io::Result<()> {
             stop = st.stop;
         }
         if !out.is_empty() {
-            stream.write_all(&out)?;
+            stream.write_all_flush(&out)?;
             last_tx = Instant::now();
         } else if last_tx.elapsed() > PING_EVERY {
-            stream.write_all(&Frame::Ping { nonce: now_ms() as u64 }.to_bytes())?;
+            stream.write_all_flush(&Frame::Ping { nonce: now_ms() as u64 }.to_bytes())?;
             last_tx = Instant::now();
         }
         if stop {
@@ -778,5 +1006,155 @@ mod tests {
         assert!(matches!(f[1], Frame::Event { seq: 3, oid: 0, .. }));
         assert_eq!(f[2], Frame::Gone { oid: 0 });
         c.close();
+    }
+
+    const TEST_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBmzCCAUKgAwIBAgIUMmXbJaAyqzNrNNWMXEZezpDbAL8wCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMa2VzdHJlbC10ZXN0MCAXDTI2MTIxNDAzNTMwN1oYDzIxMjYx
+MTIwMDM1MzA3WjAXMRUwEwYDVQQDDAxrZXN0cmVsLXRlc3QwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAS5CqXX2rj5/ljPe6zJxhH6iauM7x2/manZ7mEiBhZKN52b
+eOC6PMYS2AXU5gDmGLH+Bs8HJDrWc5dRDXnVb4xno2owaDAaBgNVHREEEzARhwR/
+AAABgglsb2NhbGhvc3QwCQYDVR0TBAIwADALBgNVHQ8EBAMCB4AwEwYDVR0lBAww
+CgYIKwYBBQUHAwEwHQYDVR0OBBYEFJGPQihAq1+JbtS0x6k4jOwVeyvMMAoGCCqG
+SM49BAMCA0cAMEQCIC0q/QYPkcXM5WZEp5MAeTe25HRsvRimOXNBEhBVhMJ5AiB7
+qRFGR5h5kDdZZrqppUK7NcetBfgapL45Uf9kK0n6mg==
+-----END CERTIFICATE-----
+";
+
+    const TEST_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgI9mft3B/sTwNnh1N
+cjWwNgDDPQpDFXOy8E5662q1vzShRANCAAS5CqXX2rj5/ljPe6zJxhH6iauM7x2/
+manZ7mEiBhZKN52beOC6PMYS2AXU5gDmGLH+Bs8HJDrWc5dRDXnVb4xn
+-----END PRIVATE KEY-----
+";
+
+    const TEST_CERT_SHA256: &str =
+        "sha256:48e52248a07a6cad0cb0504aba4d733805c54e6831de906d01ed7d26de4054f3";
+
+    fn test_server_tls_config() -> Arc<rustls::ServerConfig> {
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> = pem::parse_many(TEST_CERT_PEM.as_bytes())
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.tag() == "CERTIFICATE")
+            .map(|p| rustls::pki_types::CertificateDer::from(p.into_contents()))
+            .collect();
+        let key_der = pem::parse_many(TEST_KEY_PEM.as_bytes())
+            .unwrap()
+            .into_iter()
+            .find(|p| p.tag() == "PRIVATE KEY")
+            .unwrap()
+            .into_contents();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(key_der));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn parse_sha256_pin_and_ct_eq_validate_correctly() {
+        let p1 = parse_sha256_pin(TEST_CERT_SHA256).unwrap();
+        let p2 = parse_sha256_pin(&TEST_CERT_SHA256.to_ascii_uppercase()).unwrap();
+        assert!(ct_eq_32(&p1, &p2));
+        let mut p3 = p1;
+        p3[31] ^= 1;
+        assert!(!ct_eq_32(&p1, &p3));
+        assert!(parse_sha256_pin("48e52248a07a6cad0cb0504aba4d733805c54e6831de906d01ed7d26de4054f3").is_err());
+        assert!(parse_sha256_pin("sha256:1234").is_err());
+        assert!(parse_sha256_pin("sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err());
+    }
+
+    #[test]
+    fn tls_pinned_fingerprint_match_and_mismatch() {
+        let srv_cfg = test_server_tls_config();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        // 1) Wrong fingerprint pin MUST fail TLS handshake before sending HELLO
+        let mut bad_opts = Options::new(&addr, "tls-bad");
+        bad_opts.token = "tok".into();
+        bad_opts.tls = true;
+        bad_opts.tls_fingerprint =
+            Some("sha256:0000000000000000000000000000000000000000000000000000000000000000".into());
+        let bad_client = Client::start(bad_opts);
+        {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let conn = rustls::ServerConnection::new(Arc::clone(&srv_cfg)).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            let mut tmp = [0u8; 64];
+            // Client must abort TLS handshake with error (never sends HELLO)
+            let r = stream.read(&mut tmp);
+            assert!(matches!(r, Err(_) | Ok(0)), "expected handshake failure, got {:?}", r);
+        }
+        for _ in 0..50 {
+            if !bad_client.stats().last_error.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!bad_client.stats().connected);
+        assert!(
+            bad_client.stats().last_error.contains("fingerprint") || !bad_client.stats().last_error.is_empty(),
+            "expected TLS pin mismatch error, got {:?}",
+            bad_client.stats().last_error
+        );
+        bad_client.close();
+
+        // 2) Matching fingerprint pin MUST succeed and deliver frames over TLS
+        let mut ok_opts = Options::new(&addr, "tls-ok");
+        ok_opts.token = "tok-ok".into();
+        ok_opts.tls = true;
+        ok_opts.tls_fingerprint = Some(TEST_CERT_SHA256.into());
+        let ok_client = Client::start(ok_opts);
+        let sid = ok_client.schema(schema());
+        let obj = ok_client.object("host/n1", sid, 10, &[]);
+        obj.push_at(1_700_000_000_000, &[Value::Gauge(42.0)]);
+
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conn = rustls::ServerConnection::new(Arc::clone(&srv_cfg)).unwrap();
+        let mut tls_srv = rustls::StreamOwned::new(conn, tcp);
+        let mut rbuf = Vec::new();
+        let read_tls_frames = |srv: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+                               rbuf: &mut Vec<u8>,
+                               n: usize|
+         -> Vec<Frame> {
+            let mut out = Vec::new();
+            while out.len() < n {
+                while out.len() < n {
+                    match next_frame(rbuf).unwrap() {
+                        Some(Frame::Ping { .. }) => {}
+                        Some(f) => out.push(f),
+                        None => break,
+                    }
+                }
+                if out.len() < n {
+                    assert!(read_some(srv, rbuf).unwrap());
+                }
+            }
+            out
+        };
+        let hello = read_tls_frames(&mut tls_srv, &mut rbuf, 1);
+        assert!(matches!(&hello[0], Frame::Hello { token, .. } if token == "tok-ok"));
+        tls_srv
+            .write_all(&Frame::Welcome { version: 1, server_time_ms: 0, last_seq: 0 }.to_bytes())
+            .unwrap();
+        tls_srv.flush().unwrap();
+        let frames = read_tls_frames(&mut tls_srv, &mut rbuf, 3);
+        assert!(matches!(frames[0], Frame::Schema { sid: 1, .. }));
+        assert!(matches!(frames[1], Frame::Object { .. }));
+        assert!(matches!(frames[2], Frame::Data { seq: 1, .. }));
+        tls_srv.write_all(&Frame::Ack { seq: 1 }.to_bytes()).unwrap();
+        tls_srv.flush().unwrap();
+        assert!(ok_client.flush(Duration::from_secs(5)));
+        ok_client.close();
     }
 }

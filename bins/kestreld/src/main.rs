@@ -6,16 +6,22 @@
 #[macro_use]
 mod log;
 
+mod auth;
 mod config;
 mod http;
 mod ingest;
 mod json;
 mod server;
+mod tls;
 
 use std::sync::atomic::Ordering;
 
 extern "C" fn on_signal(_sig: libc::c_int) {
     server::STOP.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn on_sighup(_sig: libc::c_int) {
+    server::RELOAD.store(true, Ordering::SeqCst);
 }
 
 fn main() {
@@ -51,6 +57,8 @@ fn main() {
         let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::signal(libc::SIGTERM, handler);
         libc::signal(libc::SIGINT, handler);
+        let hup = on_sighup as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::signal(libc::SIGHUP, hup);
     }
     let mut srv = match server::Server::new(cfg) {
         Ok(s) => s,

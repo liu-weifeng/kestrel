@@ -34,7 +34,7 @@ sys.exit(0 if r else 1)" 2>&1)
 
 start_server() {
     $BIN/kestreld --data "$DATA" --listen 127.0.0.1:$PORT --http 127.0.0.1:$HTTP \
-        flush_interval=5 startup_grace=20 \
+        allow_insecure_no_auth=true flush_interval=5 startup_grace=20 \
         class.sim.raw_span=3600 class.sim.tiers=60:120,300:288 class.sim.burst_keep_days=0 class.sim.burst_file_max=0 >>"$DATA/kestreld.log" 2>&1 &
     SRV=$!
     sleep 1

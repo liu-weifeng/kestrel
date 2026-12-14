@@ -19,8 +19,11 @@
 """
 
 import collections
+import hashlib
+import hmac
 import os
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -85,6 +88,21 @@ def _frame(ty, payload):
     return struct.pack("<IB", len(payload) + 1, ty) + payload
 
 
+def _parse_sha256_pin(pin):
+    if not isinstance(pin, str):
+        raise ValueError("tls_fingerprint must be a string 'sha256:<64-hex>'")
+    s = pin.strip()
+    if not s.lower().startswith("sha256:"):
+        raise ValueError("tls_fingerprint must start with 'sha256:'")
+    hex_part = s[7:].replace(":", "").lower()
+    if len(hex_part) != 64:
+        raise ValueError("tls_fingerprint must be sha256:<64-hex>")
+    try:
+        return bytes.fromhex(hex_part)
+    except ValueError:
+        raise ValueError("tls_fingerprint contains invalid hex")
+
+
 def aligned_now_ms(interval):
     """当前时间按 interval 秒对齐（四舍五入），毫秒。"""
     step = max(1, int(interval)) * 1000
@@ -132,11 +150,14 @@ class Object(object):
 
 
 class Client(object):
-    def __init__(self, addr, source, host=None, token="", max_buffer=4 << 20):
+    def __init__(self, addr, source, host=None, token="", max_buffer=4 << 20,
+                 tls=False, tls_fingerprint=None):
         """addr 是 "主机:端口" 或 (主机, 端口)。启动后台线程后立即返回，连不上会一直重试。
 
         max_buffer 是未确认数据的缓冲上限（字节），要装得下服务端一个落盘周期（默认 120 秒）
         再加同步时间的数据，每行约 20 + 8 × 字段数 字节；一个进程推上千个对象时要调大。
+        tls 为 True 或提供 tls_fingerprint（格式 "sha256:<64-hex>"）时启用 TLS 加密传输；
+        指定 tls_fingerprint 时以恒定时间校验服务端叶证书 DER 的 SHA-256 指纹（OT-S26）。
         """
         if isinstance(addr, str):
             h, _, p = addr.rpartition(":")
@@ -146,6 +167,8 @@ class Client(object):
         self._host = host or socket.gethostname()
         self._token = token
         self._max_buffer = max_buffer
+        self._tls_fingerprint = _parse_sha256_pin(tls_fingerprint) if tls_fingerprint is not None else None
+        self._tls = bool(tls) or (self._tls_fingerprint is not None)
         self._session = (int(time.time() * 1e9) ^ (os.getpid() << 40)) & 0xFFFFFFFFFFFFFFFF | 1
 
         self._cv = threading.Condition()
@@ -361,6 +384,35 @@ class Client(object):
 
     # ---- 后台线程 ----
 
+    def _wrap_tls(self, sock):
+        if self._tls_fingerprint is not None:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        else:
+            ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls_sock = ctx.wrap_socket(sock, server_hostname=self._addr[0])
+        if self._tls_fingerprint is not None:
+            der = tls_sock.getpeercert(binary_form=True)
+            if not der:
+                try:
+                    tls_sock.close()
+                except OSError:
+                    pass
+                raise ssl.SSLError("server presented no TLS certificate")
+            actual = hashlib.sha256(der).digest()
+            if not hmac.compare_digest(actual, self._tls_fingerprint):
+                try:
+                    tls_sock.close()
+                except OSError:
+                    pass
+                raise ssl.SSLError(
+                    "TLS certificate fingerprint mismatch: got sha256:%s" % actual.hex()
+                )
+        return tls_sock
+
     def _worker(self):
         backoff = 1.0
         while True:
@@ -373,6 +425,8 @@ class Client(object):
             try:
                 sock = socket.create_connection(self._addr, timeout=5.0)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if self._tls:
+                    sock = self._wrap_tls(sock)
                 if self._run_conn(sock):
                     return
             except (OSError, ValueError, struct.error) as e:
@@ -406,7 +460,7 @@ class Client(object):
         """读一次。读到数据返回 True，超时返回 False，对端关闭抛 OSError。"""
         try:
             data = sock.recv(65536)
-        except socket.timeout:
+        except (socket.timeout, TimeoutError):
             return False
         if not data:
             raise OSError("closed by server")

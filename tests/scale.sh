@@ -32,7 +32,7 @@ dev_sectors(){ awk -v d="$DEV" '$3 == d {print $10}' /proc/diskstats; }
 timeit()     { curl -s -o /dev/null --max-time 60 -w '%{time_total} %{size_download}' "$1" | awk '{printf "%.1f ms, %d 字节", $1 * 1000, $2}'; }
 
 start_server() {
-    $BIN/kestreld --data "$DATA" --listen 127.0.0.1:$PORT --http 127.0.0.1:$HTTP ${KESTRELD_ARGS:-} >>"$DATA/kestreld.log" 2>&1 &
+    $BIN/kestreld --data "$DATA" --listen 127.0.0.1:$PORT --http 127.0.0.1:$HTTP allow_insecure_no_auth=true ${KESTRELD_ARGS:-} >>"$DATA/kestreld.log" 2>&1 &
     SRV=$!
 }
 

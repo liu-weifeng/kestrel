@@ -26,7 +26,7 @@ rm -rf "$DATA"; mkdir -p "$DATA"
 
 stat_field() { curl -s --max-time 20 "$API/stats" | python3 -c "import json,sys; print(json.load(sys.stdin)['$1'])" 2>/dev/null; }
 
-$BIN/kestreld --data "$DATA" --listen 127.0.0.1:$PORT --http 127.0.0.1:$HTTP ${KESTRELD_ARGS:-} >>"$DATA/kestreld.log" 2>&1 &
+$BIN/kestreld --data "$DATA" --listen 127.0.0.1:$PORT --http 127.0.0.1:$HTTP allow_insecure_no_auth=true ${KESTRELD_ARGS:-} >>"$DATA/kestreld.log" 2>&1 &
 SRV=$!
 sleep 1
 $BIN/examples/hostpush 127.0.0.1:$PORT --interval $IV --objects $N --fields $F >"$DATA/hostpush.log" 2>&1 &

@@ -11,8 +11,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io;
+use std::net::TcpListener;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,12 +23,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use kestrel_proto::{errcode, split_frame, Frame, MAX_FRAME};
 use kestrel_store::{SealDone, SealJob, Store};
 
-use crate::config::Config;
+use crate::auth::AuthStore;
+use crate::config::{Config, TlsMode};
 use crate::http::{self, Reply, ServerInfo};
 use crate::ingest::{self, IngestState, Session};
+use crate::tls::{self, ConnStream, ReadOutcome};
 
 /// 收到 SIGTERM / SIGINT 后置位，主循环看到就收尾退出。
 pub static STOP: AtomicBool = AtomicBool::new(false);
+/// 收到 SIGHUP 后置位，主循环立即热重载 `tokens_dir` 并断开被吊销的连接（OT-S26）。
+pub static RELOAD: AtomicBool = AtomicBool::new(false);
 /// 同步线程最近一次 `syncfs` 是否失败。
 static SYNC_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -151,7 +155,7 @@ enum ConnKind {
 
 struct Conn {
     gen: u32,
-    stream: TcpStream,
+    stream: ConnStream,
     peer: String,
     rbuf: Vec<u8>,
     wbuf: Vec<u8>,
@@ -171,12 +175,14 @@ struct Conn {
 struct AckMark {
     idx: usize,
     gen: u32,
-    session: u64,
+    session_key: (String, u64),
     seq: u64,
 }
 
 pub struct Server {
     cfg: Config,
+    auth: AuthStore,
+    tls_cfg: Option<Arc<rustls::ServerConfig>>,
     store: Store,
     ep: Epoll,
     ingest_l: TcpListener,
@@ -184,7 +190,7 @@ pub struct Server {
     conns: Vec<Option<Conn>>,
     free: Vec<usize>,
     next_gen: u32,
-    sessions: HashMap<u64, Session>,
+    sessions: HashMap<(String, u64), Session>,
     sync_tx: Sender<()>,
     sync_efd: RawFd,
     /// 同步线程正在做的那一次落盘对应的确认标记；`None` = 空闲。
@@ -310,6 +316,15 @@ fn statvfs_free_bytes(dir: &std::path::Path) -> Option<u64> {
 
 impl Server {
     pub fn new(cfg: Config) -> Result<Server, String> {
+        cfg.validate()?;
+        let tls_cfg = if cfg.tls_mode != TlsMode::Off {
+            let cert = cfg.tls_cert.as_deref().ok_or_else(|| "missing tls_cert".to_string())?;
+            let key = cfg.tls_key.as_deref().ok_or_else(|| "missing tls_key".to_string())?;
+            Some(tls::load_server_config(cert, key)?)
+        } else {
+            None
+        };
+        let auth = AuthStore::from_config(&cfg);
         let now = (now_ms() / 1000) as u32;
         let mut store = Store::open(std::path::Path::new(&cfg.data), cfg.store.clone(), now)
             .map_err(|e| format!("open store at {}: {}", cfg.data, e))?;
@@ -334,6 +349,8 @@ impl Server {
         let (query_tx, query_rx) = spawn_queriers(cfg.query_threads, query_efd).map_err(io_err)?;
         Ok(Server {
             cfg,
+            auth,
+            tls_cfg,
             store,
             ep,
             ingest_l,
@@ -379,17 +396,27 @@ impl Server {
         })
     }
 
+    #[cfg(test)]
+    pub fn local_addrs(&self) -> io::Result<(std::net::SocketAddr, std::net::SocketAddr)> {
+        Ok((self.ingest_l.local_addr()?, self.http_l.local_addr()?))
+    }
+
     pub fn run(&mut self) -> io::Result<()> {
+        self.run_until(&STOP, &RELOAD)
+    }
+
+    pub fn run_until(&mut self, stop: &AtomicBool, reload: &AtomicBool) -> io::Result<()> {
         let mut evs = vec![libc::epoll_event { events: 0, u64: 0 }; 256];
         log_info!(
-            "kestreld up: data={} ingest={} http={} objects={}",
+            "kestreld up: data={} ingest={} http={} tls={:?} objects={}",
             self.cfg.data,
             self.cfg.listen,
             self.cfg.http,
+            self.cfg.tls_mode,
             self.store.objects().count()
         );
-        while !STOP.load(Ordering::SeqCst) {
-            let n = self.ep.wait(&mut evs, 1000)?;
+        while !stop.load(Ordering::SeqCst) {
+            let n = self.ep.wait(&mut evs, 200)?;
             let now = (now_ms() / 1000) as u32;
             for ev in evs.iter().take(n) {
                 let ev = *ev;
@@ -404,7 +431,7 @@ impl Server {
                     t => self.conn_event(t, flags, now),
                 }
             }
-            self.timers(now);
+            self.timers(now, reload);
         }
         log_info!("stopping: flushing");
         let now = (now_ms() / 1000) as u32;
@@ -439,7 +466,28 @@ impl Server {
             if stream.set_nonblocking(true).is_err() {
                 continue;
             }
-            let _ = stream.set_nodelay(true);
+            stream.set_nodelay(true).ok();
+            let conn_stream = if is_http {
+                ConnStream::plain(stream)
+            } else {
+                match self.cfg.tls_mode {
+                    TlsMode::Off => ConnStream::plain(stream),
+                    TlsMode::Optional => ConnStream::pending_detect(stream),
+                    TlsMode::Required => match self.tls_cfg.as_ref() {
+                        Some(tls_cfg) => match ConnStream::tls(stream, tls_cfg) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                log_rl!(crate::log::Level::Warn, "tls accept {}: {}", addr, e);
+                                continue;
+                            }
+                        },
+                        None => {
+                            log_rl!(crate::log::Level::Warn, "tls required but missing config, dropping {}", addr);
+                            continue;
+                        }
+                    },
+                }
+            };
             let idx = match self.free.pop() {
                 Some(i) => i,
                 None => {
@@ -455,7 +503,7 @@ impl Server {
             let gen = self.next_gen;
             self.next_gen = self.next_gen.wrapping_add(1).max(1);
             let token = ((gen as u64) << 32) | (idx as u64 + TOKEN_BASE);
-            if let Err(e) = self.ep.add(stream.as_raw_fd(), EV_IN, token) {
+            if let Err(e) = self.ep.add(conn_stream.as_raw_fd(), EV_IN, token) {
                 log_warn!("epoll add: {}", e);
                 self.free.push(idx);
                 if is_http {
@@ -467,7 +515,7 @@ impl Server {
             }
             self.conns[idx] = Some(Conn {
                 gen,
-                stream,
+                stream: conn_stream,
                 peer: addr.to_string(),
                 rbuf: Vec::new(),
                 wbuf: Vec::new(),
@@ -539,33 +587,16 @@ impl Server {
         };
         conn.last_io = now;
         let pre_hello = matches!(&conn.kind, ConnKind::Ingest(st) if !st.hello);
-        let mut buf = [0u8; 65536];
-        let mut eof = false;
-        for _ in 0..16 {
-            let max_chunk = if pre_hello {
-                (MAX_HELLO_FRAME + 5).saturating_sub(conn.rbuf.len()).max(1).min(buf.len())
-            } else {
-                buf.len()
-            };
-            match conn.stream.read(&mut buf[..max_chunk]) {
-                Ok(0) => {
-                    eof = true;
-                    break;
-                }
-                Ok(n) => {
-                    conn.rbuf.extend_from_slice(&buf[..n]);
-                    if pre_hello && conn.rbuf.len() > MAX_HELLO_FRAME + 4 {
-                        break;
-                    }
-                    if n < max_chunk {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return true,
-            }
-        }
+        let eof = match conn.stream.read_into(
+            &mut conn.rbuf,
+            pre_hello,
+            MAX_HELLO_FRAME,
+            self.tls_cfg.as_ref(),
+            &conn.peer,
+        ) {
+            ReadOutcome::Ok { eof } => eof,
+            ReadOutcome::CloseNow => return true,
+        };
 
         let Conn { rbuf, wbuf, kind, close_after_write, peer, pending, gen, stream, .. } = conn;
         if pending.is_some() {
@@ -598,6 +629,7 @@ impl Server {
                                 &mut self.store,
                                 &mut self.sessions,
                                 &self.cfg,
+                                &self.auth,
                                 st,
                                 ty,
                                 payload,
@@ -674,27 +706,22 @@ impl Server {
             Some(c) => c,
             None => return true,
         };
-        while conn.wpos < conn.wbuf.len() {
-            match conn.stream.write(&conn.wbuf[conn.wpos..]) {
-                Ok(0) => return true,
-                Ok(n) => conn.wpos += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return true,
-            }
+        if conn.stream.flush_out(&conn.wbuf, &mut conn.wpos, conn.close_after_write).is_err() {
+            return true;
         }
-        let drained = conn.wpos >= conn.wbuf.len();
-        if drained {
+        let wbuf_empty = conn.wpos >= conn.wbuf.len();
+        if wbuf_empty {
             conn.wbuf.clear();
             conn.wpos = 0;
-            if conn.close_after_write {
-                return true;
-            }
         } else if conn.wbuf.len() - conn.wpos > MAX_WBUF {
             return true;
         }
+        let drained = wbuf_empty && !conn.stream.wants_write();
+        if drained && conn.close_after_write {
+            return true;
+        }
         if conn.want_out == drained {
-            // 登记状态要变：还有剩余就要可写事件，发完了就不要。
+            // 登记状态要变：还有剩余（或 TLS 待发握手/密文）就要可写事件，发完了就不要。
             let token = ((conn.gen as u64) << 32) | (idx as u64 + TOKEN_BASE);
             let events = if drained { EV_IN } else { EV_IN | EV_OUT };
             if self.ep.modify(conn.stream.as_raw_fd(), events, token).is_err() {
@@ -713,7 +740,8 @@ impl Server {
             }
             if let ConnKind::Ingest(st) = &conn.kind {
                 if st.hello {
-                    if let Some(s) = self.sessions.get_mut(&st.session) {
+                    let skey = st.session_key();
+                    if let Some(s) = self.sessions.get_mut(&skey) {
                         s.recv_seq = s.recv_seq.max(st.recv_seq);
                     }
                     log_info!("ingest {} ({}@{}) closed: {} objects, {} rows", conn.peer, st.source, st.host, st.objects.len(), st.rows);
@@ -749,7 +777,7 @@ impl Server {
         // 新段已经落盘，被它取代的旧日志现在可以删了（同步扣减增量磁盘记账，OT-S01）。
         self.store.delete_superseded(&superseded);
         for m in marks {
-            if let Some(s) = self.sessions.get_mut(&m.session) {
+            if let Some(s) = self.sessions.get_mut(&m.session_key) {
                 s.acked = s.acked.max(m.seq);
             }
             let mut send = false;
@@ -821,7 +849,42 @@ impl Server {
         }
     }
 
-    fn timers(&mut self, now: u32) {
+    fn reload_tokens(&mut self, force: bool) {
+        if !self.auth.reload_if_changed(force) {
+            return;
+        }
+        let mut revoked = Vec::new();
+        for (idx, slot) in self.conns.iter().enumerate() {
+            if let Some(conn) = slot {
+                if let ConnKind::Ingest(st) = &conn.kind {
+                    if st.hello {
+                        let active = st
+                            .principal
+                            .as_ref()
+                            .map(|p| self.auth.is_active(p, st.auth_gen))
+                            .unwrap_or(false);
+                        if !active {
+                            log_warn!(
+                                "revoking ingest connection {} ({}@{}): principal token removed or changed",
+                                conn.peer,
+                                st.source,
+                                st.host
+                            );
+                            revoked.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+        for idx in revoked {
+            self.close_conn(idx);
+        }
+    }
+
+    fn timers(&mut self, now: u32, reload: &AtomicBool) {
+        if reload.swap(false, Ordering::SeqCst) {
+            self.reload_tokens(true);
+        }
         if now != self.last_reap {
             self.last_reap = now;
             self.reap_idle(now);
@@ -838,6 +901,7 @@ impl Server {
             }
             self.last_tick = now;
             self.last_tick_mono = Instant::now();
+            self.reload_tokens(false);
             let began = Instant::now();
             self.store.tick(now);
             if !self.seal_busy {
@@ -880,15 +944,15 @@ impl Server {
             if let Some(conn) = slot {
                 if let ConnKind::Ingest(st) = &conn.kind {
                     if st.hello && st.recv_seq > 0 {
-                        marks.push(AckMark { idx, gen: conn.gen, session: st.session, seq: st.recv_seq });
+                        marks.push(AckMark { idx, gen: conn.gen, session_key: st.session_key(), seq: st.recv_seq });
                     }
                 }
             }
         }
         // 已经断开的会话也要记：它重连时 WELCOME 里要带上已落盘的序号。
-        for (session, s) in &self.sessions {
-            if s.recv_seq > s.acked && !marks.iter().any(|m| m.session == *session) {
-                marks.push(AckMark { idx: usize::MAX, gen: 0, session: *session, seq: s.recv_seq });
+        for (skey, s) in &self.sessions {
+            if s.recv_seq > s.acked && !marks.iter().any(|m| m.session_key == *skey) {
+                marks.push(AckMark { idx: usize::MAX, gen: 0, session_key: skey.clone(), seq: s.recv_seq });
             }
         }
         let superseded = self.store.take_superseded();
@@ -994,6 +1058,297 @@ mod tests {
             store.next_seal(due + 10).is_some(),
             "expected log.sealing to be unfrozen and retryable after backoff"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_tmpdir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("kestreld-srv-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_test_certs(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let cert = dir.join("server.crt");
+        let key = dir.join("server.key");
+        std::fs::write(&cert, crate::tls::test_certs::TEST_CERT_PEM).unwrap();
+        std::fs::write(&key, crate::tls::test_certs::TEST_KEY_PEM).unwrap();
+        (cert, key)
+    }
+
+    fn spawn_test_server(
+        cfg: Config,
+    ) -> (std::net::SocketAddr, std::net::SocketAddr, Arc<AtomicBool>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let mut srv = Server::new(cfg).unwrap();
+        let (ingest_addr, http_addr) = srv.local_addrs().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reload = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let reload_c = Arc::clone(&reload);
+        let handle = thread::spawn(move || {
+            let _ = srv.run_until(&stop_c, &reload_c);
+        });
+        (ingest_addr, http_addr, stop, reload, handle)
+    }
+
+    fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        write!(s, "GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", path).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    }
+
+    #[test]
+    fn server_rejects_empty_token_at_startup_sys35b() {
+        let dir = test_tmpdir("empty-token");
+        let mut cfg = Config::default();
+        cfg.data = dir.to_string_lossy().into_owned();
+        cfg.listen = "127.0.0.1:0".into();
+        cfg.http = "127.0.0.1:0".into();
+        let err = Server::new(cfg).err().expect("empty token must fail Server::new");
+        assert!(err.contains("SYS-35b"), "unexpected error: {}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_required_accepts_pinned_client_and_rejects_wrong_pin_and_plaintext() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let dir = test_tmpdir("tls-required");
+        let data = dir.join("data");
+        let tdir = dir.join("tokens.d");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&tdir).unwrap();
+        std::fs::write(tdir.join("h1.conf"), "host_id = mid-tls\ntoken = secret-tls\nallow_vm = true\n").unwrap();
+        let (cert, key) = write_test_certs(&dir);
+
+        let mut cfg = Config::default();
+        cfg.data = data.to_string_lossy().into_owned();
+        cfg.listen = "127.0.0.1:0".into();
+        cfg.http = "127.0.0.1:0".into();
+        cfg.tokens_dir = Some(tdir);
+        cfg.tls_mode = TlsMode::Required;
+        cfg.tls_cert = Some(cert);
+        cfg.tls_key = Some(key);
+        cfg.store.min_free_bytes = 0;
+        cfg.store.flush_interval = 1;
+
+        let (ingest_addr, http_addr, stop, _reload, handle) = spawn_test_server(cfg);
+
+        // 1) Plaintext client on TlsMode::Required must be rejected immediately (no WELCOME)
+        {
+            let mut plain = TcpStream::connect(ingest_addr).unwrap();
+            plain.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let hello = Frame::Hello {
+                version: kestrel_proto::PROTO_VERSION,
+                source: "plain".into(),
+                host: "mid-tls".into(),
+                session: 1,
+                token: "secret-tls".into(),
+            };
+            let _ = plain.write_all(&hello.to_bytes());
+            let mut buf = [0u8; 256];
+            let mut got_welcome = false;
+            loop {
+                match plain.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(Some((ty, _, _))) = split_frame(&buf[..n]) {
+                            if ty == kestrel_proto::ty::WELCOME {
+                                got_welcome = true;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(!got_welcome, "plaintext client must not receive WELCOME under TlsMode::Required");
+        }
+
+        // 2) TLS client with WRONG fingerprint pin must fail to connect
+        {
+            let mut bad_opts = kestrel_client::Options::new(&ingest_addr.to_string(), "bad-pin");
+            bad_opts.token = "secret-tls".into();
+            bad_opts.tls = true;
+            bad_opts.tls_fingerprint =
+                Some("sha256:0000000000000000000000000000000000000000000000000000000000000000".into());
+            let c_bad = kestrel_client::Client::start(bad_opts);
+            for _ in 0..50 {
+                if !c_bad.stats().last_error.is_empty() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(!c_bad.stats().connected);
+            assert!(!c_bad.stats().last_error.is_empty());
+            c_bad.close();
+        }
+
+        // 3) TLS client with MATCHING fingerprint pin connects, registers host/mid-tls, and flushes!
+        {
+            let mut ok_opts = kestrel_client::Options::new(&ingest_addr.to_string(), "ok-tls");
+            ok_opts.token = "secret-tls".into();
+            ok_opts.tls = true;
+            ok_opts.tls_fingerprint = Some(crate::tls::test_certs::TEST_CERT_SHA256.into());
+            let c_ok = kestrel_client::Client::start(ok_opts);
+            let sid = c_ok.schema(kestrel_proto::Schema::new(
+                "host.basic",
+                vec![kestrel_proto::FieldDef::gauge("cpu", "%")],
+            ));
+            let obj = c_ok.object("host/mid-tls", sid, 1, &[]);
+            obj.push(&[kestrel_client::Value::Gauge(33.5)]);
+            assert!(c_ok.flush(Duration::from_secs(20)), "TLS pinned client failed to flush: {:?}", c_ok.stats());
+            c_ok.close();
+        }
+
+        let body = http_get(http_addr, "/api/v1/objects?class=host");
+        assert!(body.contains("host/mid-tls"), "expected host/mid-tls in HTTP response: {}", body);
+        assert!(body.contains("\"owner\":\"mid-tls\""), "expected owner=mid-tls in HTTP response: {}", body);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_optional_accepts_both_tls_and_plaintext_via_msg_peek() {
+        use std::time::Duration;
+
+        let dir = test_tmpdir("tls-optional");
+        let data = dir.join("data");
+        let tdir = dir.join("tokens.d");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&tdir).unwrap();
+        std::fs::write(tdir.join("p.conf"), "host_id = mid-plain\ntoken = tok-plain\n").unwrap();
+        std::fs::write(tdir.join("t.conf"), "host_id = mid-tls\ntoken = tok-tls\n").unwrap();
+        let (cert, key) = write_test_certs(&dir);
+
+        let mut cfg = Config::default();
+        cfg.data = data.to_string_lossy().into_owned();
+        cfg.listen = "127.0.0.1:0".into();
+        cfg.http = "127.0.0.1:0".into();
+        cfg.tokens_dir = Some(tdir);
+        cfg.tls_mode = TlsMode::Optional;
+        cfg.tls_cert = Some(cert);
+        cfg.tls_key = Some(key);
+        cfg.store.min_free_bytes = 0;
+        cfg.store.flush_interval = 1;
+
+        let (ingest_addr, http_addr, stop, _reload, handle) = spawn_test_server(cfg);
+
+        // Plaintext client on the SAME :7410 listener
+        let mut p_opts = kestrel_client::Options::new(&ingest_addr.to_string(), "plain-cli");
+        p_opts.token = "tok-plain".into();
+        p_opts.tls = false;
+        let c_plain = kestrel_client::Client::start(p_opts);
+        let psid = c_plain.schema(kestrel_proto::Schema::new(
+            "host.basic",
+            vec![kestrel_proto::FieldDef::gauge("cpu", "%")],
+        ));
+        c_plain.object("host/mid-plain", psid, 1, &[]).push(&[kestrel_client::Value::Gauge(11.0)]);
+
+        // TLS client on the SAME :7410 listener
+        let mut t_opts = kestrel_client::Options::new(&ingest_addr.to_string(), "tls-cli");
+        t_opts.token = "tok-tls".into();
+        t_opts.tls = true;
+        t_opts.tls_fingerprint = Some(crate::tls::test_certs::TEST_CERT_SHA256.into());
+        let c_tls = kestrel_client::Client::start(t_opts);
+        let tsid = c_tls.schema(kestrel_proto::Schema::new(
+            "host.basic",
+            vec![kestrel_proto::FieldDef::gauge("cpu", "%")],
+        ));
+        c_tls.object("host/mid-tls", tsid, 1, &[]).push(&[kestrel_client::Value::Gauge(22.0)]);
+
+        assert!(c_plain.flush(Duration::from_secs(20)), "plain failed: {:?}", c_plain.stats());
+        assert!(c_tls.flush(Duration::from_secs(20)), "tls failed: {:?}", c_tls.stats());
+        c_plain.close();
+        c_tls.close();
+
+        let body = http_get(http_addr, "/api/v1/objects?class=host");
+        assert!(body.contains("host/mid-plain"), "missing host/mid-plain: {}", body);
+        assert!(body.contains("host/mid-tls"), "missing host/mid-tls: {}", body);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hot_reload_revocation_disconnects_active_ingest_conns() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let dir = test_tmpdir("revoke");
+        let data = dir.join("data");
+        let tdir = dir.join("tokens.d");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&tdir).unwrap();
+        std::fs::write(tdir.join("a.conf"), "host_id = mid-a\ntoken = tok-a-1\n").unwrap();
+        std::fs::write(tdir.join("b.conf"), "host_id = mid-b\ntoken = tok-b-1\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.data = data.to_string_lossy().into_owned();
+        cfg.listen = "127.0.0.1:0".into();
+        cfg.http = "127.0.0.1:0".into();
+        cfg.tokens_dir = Some(tdir.clone());
+        cfg.store.min_free_bytes = 0;
+
+        let (ingest_addr, _http_addr, stop, reload, handle) = spawn_test_server(cfg);
+
+        let connect_and_hello = |tok: &str, sess: u64| -> (TcpStream, Frame) {
+            let mut s = TcpStream::connect(ingest_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let h = Frame::Hello {
+                version: kestrel_proto::PROTO_VERSION,
+                source: "test".into(),
+                host: "h".into(),
+                session: sess,
+                token: tok.into(),
+            };
+            s.write_all(&h.to_bytes()).unwrap();
+            let mut rbuf = Vec::new();
+            let mut tmp = [0u8; 256];
+            loop {
+                let n = s.read(&mut tmp).unwrap();
+                assert!(n > 0, "unexpected EOF waiting for reply");
+                rbuf.extend_from_slice(&tmp[..n]);
+                if let Some((ty, pl, _)) = split_frame(&rbuf).unwrap() {
+                    return (s, Frame::decode(ty, pl).unwrap());
+                }
+            }
+        };
+
+        let (mut sa, fa) = connect_and_hello("tok-a-1", 1);
+        assert!(matches!(fa, Frame::Welcome { .. }));
+        let (mut sb, fb) = connect_and_hello("tok-b-1", 2);
+        assert!(matches!(fb, Frame::Welcome { .. }));
+
+        // Rotate mid-a's token AND delete mid-b's token, then trigger reload (SIGHUP equivalent)
+        std::fs::write(tdir.join("a.conf"), "host_id = mid-a\ntoken = tok-a-2\n").unwrap();
+        std::fs::remove_file(tdir.join("b.conf")).unwrap();
+        reload.store(true, Ordering::SeqCst);
+
+        // Both active connections MUST be closed immediately by server!
+        let mut buf = [0u8; 64];
+        assert!(matches!(sa.read(&mut buf), Ok(0) | Err(_)), "rotated host conn must be closed");
+        assert!(matches!(sb.read(&mut buf), Ok(0) | Err(_)), "deleted host conn must be closed");
+
+        // Old tokens now rejected with AUTH, new token accepted!
+        let (_, f_old) = connect_and_hello("tok-a-1", 3);
+        assert!(matches!(f_old, Frame::Error { code: errcode::AUTH, .. }));
+        let (_, f_del) = connect_and_hello("tok-b-1", 4);
+        assert!(matches!(f_del, Frame::Error { code: errcode::AUTH, .. }));
+        let (_, f_new) = connect_and_hello("tok-a-2", 5);
+        assert!(matches!(f_new, Frame::Welcome { .. }));
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

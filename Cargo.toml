@@ -20,8 +20,12 @@ kestrel-proto = { path = "crates/kestrel-proto" }
 kestrel-store = { path = "crates/kestrel-store" }
 kestrel-client = { path = "crates/kestrel-client" }
 
-# 唯一的外部依赖（版本与 petrel 工作区对齐）
+# 外部依赖（版本与 ferrovirt/Cargo.lock 及离线 vendor 缓存对齐）
 libc = "0.2"
+rustls = { version = "=0.23.40", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.14"
+pem = "3.0"
+sha2 = "0.10"
 
 [profile.release]
 opt-level = 3

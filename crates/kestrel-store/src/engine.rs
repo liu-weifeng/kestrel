@@ -730,6 +730,23 @@ impl Store {
         host: &str,
         now: u32,
     ) -> Result<u64, StoreError> {
+        self.register_as(key, schema, interval, ttl, attrs, source, host, "", false, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_as(
+        &mut self,
+        key: &str,
+        schema: &Schema,
+        interval: u32,
+        ttl: u32,
+        attrs: &[(String, String)],
+        source: &str,
+        host: &str,
+        caller_owner: &str,
+        allow_handover: bool,
+        now: u32,
+    ) -> Result<u64, StoreError> {
         check_key(key)?;
         schema.validate().map_err(|e| StoreError::Invalid(e.to_string()))?;
         if interval == 0 || interval > 86400 {
@@ -741,13 +758,52 @@ impl Store {
         let ttl = if ttl == 0 { self.cfg.default_ttl(interval) } else { ttl };
 
         if let Some(id) = self.reg.id_of(key) {
-            let same = self
-                .reg
-                .get(id)
-                .map(|m| m.schema.fingerprint() == schema.fingerprint() && m.interval == interval)
-                .unwrap_or(false);
+            let (same, existing_owner, existing_state, existing_last_data, existing_last_seen, existing_interval) =
+                match self.reg.get(id) {
+                    Some(m) => (
+                        m.schema.fingerprint() == schema.fingerprint() && m.interval == interval,
+                        m.owner.clone(),
+                        m.state,
+                        m.last_data,
+                        m.last_seen,
+                        m.interval,
+                    ),
+                    None => (false, String::new(), ObjState::Retired, 0, 0, interval),
+                };
+            let owner_conflict =
+                !existing_owner.is_empty() && !caller_owner.is_empty() && existing_owner != caller_owner;
             if same {
-                return self.refresh_existing_object(id, key, schema, ttl, attrs, source, host, now);
+                if owner_conflict {
+                    if !allow_handover {
+                        return Err(StoreError::Forbidden(format!(
+                            "object '{}' is owned by '{}', not '{}'",
+                            key, existing_owner, caller_owner
+                        )));
+                    }
+                    let mut last_data = existing_last_data;
+                    if existing_state == ObjState::Live && last_data == 0 && !self.live.contains_key(&id) {
+                        self.ensure_loaded(id, now)?;
+                        if let Some(m) = self.reg.get(id) {
+                            last_data = m.last_data;
+                        }
+                    }
+                    let activity = if last_data > 0 { last_data } else { existing_last_seen };
+                    let inactive = existing_state != ObjState::Live
+                        || now.saturating_sub(activity) >= existing_interval.max(10);
+                    if !inactive {
+                        return Err(StoreError::Forbidden(format!(
+                            "object '{}' is actively owned by '{}' (last_data={}, now={})",
+                            key, existing_owner, last_data, now
+                        )));
+                    }
+                }
+                return self.refresh_existing_object(id, key, schema, ttl, attrs, source, host, caller_owner, now);
+            }
+            if owner_conflict {
+                return Err(StoreError::Forbidden(format!(
+                    "object '{}' is owned by '{}'; overwrite by '{}' rejected",
+                    key, existing_owner, caller_owner
+                )));
             }
             if !self.enforce_disk_budget(now, true) {
                 self.stats.io_errors += 1;
@@ -780,6 +836,7 @@ impl Store {
             attrs: attrs.to_vec(),
             source: source.to_string(),
             host: host.to_string(),
+            owner: caller_owner.to_string(),
             created: now,
             state: ObjState::Live,
             state_since: now,
@@ -801,17 +858,21 @@ impl Store {
         attrs: &[(String, String)],
         source: &str,
         host: &str,
+        caller_owner: &str,
         now: u32,
     ) -> Result<u64, StoreError> {
         let mut came_back = false;
         let mut changed = false;
         let mut host_changed = false;
+        let mut owner_changed = false;
         if let Some(m) = self.reg.get_mut(id) {
             let old_attr_host = m.attr("host");
             let new_attr_host = attrs.iter().find(|(k, _)| k == "host").map(|(_, v)| v.as_str());
             host_changed = m.host != host || old_attr_host != new_attr_host;
+            owner_changed = !caller_owner.is_empty() && m.owner != caller_owner;
             came_back = m.state != ObjState::Live;
             changed = came_back
+                || owner_changed
                 || m.attrs.as_slice() != attrs
                 || m.schema != *schema
                 || m.ttl != ttl
@@ -824,6 +885,9 @@ impl Store {
                 m.ttl = ttl;
                 m.source = source.to_string();
                 m.host = host.to_string();
+                if owner_changed {
+                    m.owner = caller_owner.to_string();
+                }
             }
             if came_back {
                 m.state = ObjState::Live;
@@ -838,8 +902,8 @@ impl Store {
         }
         if let Some(o) = self.live.get_mut(&id) {
             o.apply_schema(schema);
-            if host_changed {
-                // OT-S23（§2.2）：对象上报主机切换（如 VM 热迁移交接）时重置累计量差分基线，防止跨进程假尖峰。
+            if host_changed || owner_changed {
+                // OT-S23 / OT-S26（§2.2）：对象上报主机或归属切换（如 VM 热迁移交接）时重置累计量差分基线，防止跨进程假尖峰。
                 o.ctr.fill(None);
             }
         } else {
@@ -1183,6 +1247,18 @@ impl Store {
     }
 
     pub fn gone(&mut self, id: u64, now: u32) -> Result<(), StoreError> {
+        self.gone_as(id, "", now)
+    }
+
+    pub fn gone_as(&mut self, id: u64, caller_owner: &str, now: u32) -> Result<(), StoreError> {
+        if let Some(m) = self.reg.get(id) {
+            if !m.owner.is_empty() && !caller_owner.is_empty() && m.owner != caller_owner {
+                return Err(StoreError::Forbidden(format!(
+                    "object '{}' is owned by '{}', not '{}'",
+                    m.key, m.owner, caller_owner
+                )));
+            }
+        }
         self.retire(id, now, "gone")
     }
 
@@ -1368,118 +1444,7 @@ impl Store {
     pub fn close(&mut self, now: u32) -> io::Result<()> {
         self.flush_all(true, now)
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn query_series(
-        &mut self,
-        id: u64,
-        fields: &[String],
-        from: u32,
-        to: u32,
-        points: u32,
-        tier: Option<usize>,
-        now: u32,
-    ) -> Result<Series, StoreError> {
-        self.plan_series(id, fields, from, to, points, tier, now)?.run()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn plan_series(
-        &mut self,
-        id: u64,
-        fields: &[String],
-        from: u32,
-        to: u32,
-        points: u32,
-        tier: Option<usize>,
-        now: u32,
-    ) -> Result<SeriesQuery, StoreError> {
-        let meta = self.reg.get(id).ok_or(StoreError::NotFound)?;
-        let nf = meta.schema.fields.len();
-        let interval = meta.interval;
-        let mut idx: Vec<usize> = Vec::new();
-        if fields.is_empty() {
-            idx.extend(0..nf);
-        } else {
-            for f in fields {
-                match meta.schema.field_index(f) {
-                    Some(i) => idx.push(i),
-                    None => return Err(StoreError::Invalid(format!("no such field: {}", f))),
-                }
-            }
-        }
-        let cols: Vec<Col> = idx
-            .iter()
-            .map(|i| {
-                let f = &meta.schema.fields[*i];
-                Col {
-                    name: f.name.clone(),
-                    kind: f.kind,
-                    unit: f.unit.clone(),
-                    v: Vec::new(),
-                    min: Vec::new(),
-                    max: Vec::new(),
-                    count: Vec::new(),
-                    tmax: Vec::new(),
-                    mask: Vec::new(),
-                }
-            })
-            .collect();
-
-        let pol = &self.policies[self.policy_of(&meta.key)];
-        let raw_seg = pol.raw_seg;
-        let aggs = pol.aggs_for(interval);
-        let obj_tiers: Vec<usize> = aggs.iter().map(|a| a.0).collect();
-        let mut tier_list: Vec<(u32, u64)> = vec![(interval, pol.raw_span as u64)];
-        for a in &aggs {
-            tier_list.push((a.1, a.2));
-        }
-        let tier = match tier {
-            Some(t) if t < tier_list.len() => t,
-            Some(_) => return Err(StoreError::Invalid("no such tier".into())),
-            None => pick_tier(&tier_list, from, to, points, now),
-        };
-        let step = tier_list[tier].0;
-
-        if let Some(o) = self.live.get_mut(&id) {
-            if let Err(e) = flush_obj(&mut self.seg, id, o, FlushMode::Normal, now) {
-                self.stats.io_errors += 1;
-                return Err(StoreError::Io(e));
-            }
-        }
-        let (plan, open) = if tier == 0 {
-            (self.seg.plan_read(raw_seg, id, Some(rows::raw_size(nf)), from, to)?, None)
-        } else {
-            let k = tier - 1;
-            let lo = from - from % step;
-            let plan = self.seg.plan_read(obj_tiers[k], id, Some(rows::agg_size(nf)), lo, to)?;
-            let open = self
-                .live
-                .get(&id)
-                .and_then(|o| o.accs.get(k))
-                .filter(|acc| acc.has_data() && acc.t >= lo && acc.t <= to)
-                .map(|acc| acc.to_row());
-            (plan, open)
-        };
-        Ok(SeriesQuery { tier, step, nf, idx, cols, plan, open })
-    }
-
-    pub fn query_bursts(&self, id: u64, from: u32, to: u32) -> Result<Vec<Segment>, StoreError> {
-        self.plan_bursts(id, from, to)?.run()
-    }
-
-    pub fn plan_bursts(&self, id: u64, from: u32, to: u32) -> Result<BurstQuery, StoreError> {
-        if self.reg.get(id).is_none() {
-            return Err(StoreError::NotFound);
-        }
-        Ok(BurstQuery { path: self.obj_path(id, "burst"), from, to })
-    }
-
-    pub fn query_events(&mut self, from_ms: i64, to_ms: i64, obj: Option<u64>, limit: usize) -> Result<Vec<Event>, StoreError> {
-        self.plan_events(from_ms, to_ms, obj, limit)?.run()
-    }
-
-    pub fn plan_events(&mut self, from_ms: i64, to_ms: i64, obj: Option<u64>, limit: usize) -> Result<EventsQuery, StoreError> {
-        Ok(EventsQuery(self.events.plan_query(from_ms, to_ms, obj, limit)?))
-    }
 }
+
+#[path = "engine_query.rs"]
+mod engine_query;

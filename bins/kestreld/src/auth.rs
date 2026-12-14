@@ -233,7 +233,7 @@ impl AuthStore {
             next_gen: 1,
         };
         if cfg.tokens_dir.is_some() {
-            let _ = store.reload_if_changed(true);
+            let _reloaded = store.reload_if_changed(true);
         }
         store
     }

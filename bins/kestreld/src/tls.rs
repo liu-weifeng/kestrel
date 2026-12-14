@@ -125,6 +125,94 @@ impl ConnStream {
         }
     }
 
+    /// 对 `PendingDetect` 状态的连接做非阻塞 `MSG_PEEK`/读探查，判断是否为 TLS ClientHello。
+    fn probe_pending_tls(tcp: &mut TcpStream, buf: &mut [u8; 3], len: &mut u8) -> Result<Option<bool>, ()> {
+        if *len == 0 {
+            let mut hdr = [0u8; 3];
+            loop {
+                match tcp.peek(&mut hdr) {
+                    Ok(0) => return Err(()),
+                    Ok(3) => return Ok(Some(is_tls_client_hello_prefix(&hdr))),
+                    Ok(n) => {
+                        if hdr[0] != 0x16 || (n >= 2 && hdr[1] != 0x03) {
+                            return Ok(Some(false));
+                        }
+                        match tcp.read(&mut buf[..n]) {
+                            Ok(0) => return Err(()),
+                            Ok(r) => {
+                                *len = r as u8;
+                                break;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                            Err(_) => return Err(()),
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(_) => return Err(()),
+                }
+            }
+        }
+        while (*len as usize) < 3 {
+            let cur = *len as usize;
+            match tcp.read(&mut buf[cur..3]) {
+                Ok(0) => return Err(()),
+                Ok(m) => {
+                    *len += m as u8;
+                    if (*len >= 1 && buf[0] != 0x16) || (*len >= 2 && buf[1] != 0x03) {
+                        return Ok(Some(false));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(_) => return Err(()),
+            }
+        }
+        Ok(Some(is_tls_client_hello_prefix(buf)))
+    }
+
+    fn promote_pending_stream(
+        &mut self,
+        use_tls: bool,
+        rbuf: &mut Vec<u8>,
+        tls_cfg: Option<&Arc<rustls::ServerConfig>>,
+        peer: &str,
+    ) -> Result<(), ()> {
+        let prev = std::mem::replace(self, ConnStream::Closed);
+        let (tcp, buf, len) = match prev {
+            ConnStream::PendingDetect { tcp, buf, len } => (tcp, buf, len as usize),
+            _ => return Err(()),
+        };
+        if use_tls {
+            let Some(cfg) = tls_cfg else {
+                log_warn!("ingest {}: TLS detected but server has no TLS config", peer);
+                return Err(());
+            };
+            let mut tls = match rustls::ServerConnection::new(Arc::clone(cfg)) {
+                Ok(c) => Box::new(c),
+                Err(e) => {
+                    log_warn!("ingest {}: tls init failed: {}", peer, e);
+                    return Err(());
+                }
+            };
+            if len > 0 {
+                let mut slice = &buf[..len];
+                if let Err(e) = tls.read_tls(&mut slice) {
+                    log_warn!("ingest {}: tls seed read failed: {}", peer, e);
+                    return Err(());
+                }
+            }
+            *self = ConnStream::Tls { tcp, tls, close_sent: false };
+        } else {
+            if len > 0 {
+                rbuf.extend_from_slice(&buf[..len]);
+            }
+            *self = ConnStream::Plain(tcp);
+        }
+        Ok(())
+    }
+
     /// 非阻塞读取并解码到 `rbuf`（对 `PendingDetect` 先做 `MSG_PEEK` 自动协议探查）。
     pub fn read_into(
         &mut self,
@@ -135,117 +223,17 @@ impl ConnStream {
         peer: &str,
     ) -> ReadOutcome {
         let detect_decision: Option<bool> = if let ConnStream::PendingDetect { tcp, buf, len } = self {
-            let mut decision: Option<bool> = None;
-            if *len == 0 {
-                let mut hdr = [0u8; 3];
-                loop {
-                    match tcp.peek(&mut hdr) {
-                        Ok(0) => return ReadOutcome::CloseNow,
-                        Ok(3) => {
-                            decision = Some(is_tls_client_hello_prefix(&hdr));
-                            break;
-                        }
-                        Ok(n) => {
-                            if hdr[0] != 0x16 || (n >= 2 && hdr[1] != 0x03) {
-                                decision = Some(false);
-                                break;
-                            }
-                            match tcp.read(&mut buf[..n]) {
-                                Ok(0) => return ReadOutcome::CloseNow,
-                                Ok(r) => {
-                                    *len = r as u8;
-                                    while (*len as usize) < 3 {
-                                        let cur = *len as usize;
-                                        match tcp.read(&mut buf[cur..3]) {
-                                            Ok(0) => return ReadOutcome::CloseNow,
-                                            Ok(m) => {
-                                                *len += m as u8;
-                                                if (*len >= 1 && buf[0] != 0x16) || (*len >= 2 && buf[1] != 0x03) {
-                                                    decision = Some(false);
-                                                    break;
-                                                }
-                                            }
-                                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                                return ReadOutcome::Ok { eof: false };
-                                            }
-                                            Err(_) => return ReadOutcome::CloseNow,
-                                        }
-                                    }
-                                    if decision.is_none() && *len == 3 {
-                                        decision = Some(is_tls_client_hello_prefix(buf));
-                                    }
-                                    break;
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                    return ReadOutcome::Ok { eof: false };
-                                }
-                                Err(_) => return ReadOutcome::CloseNow,
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return ReadOutcome::Ok { eof: false },
-                        Err(_) => return ReadOutcome::CloseNow,
-                    }
-                }
-            } else {
-                while (*len as usize) < 3 {
-                    let cur = *len as usize;
-                    match tcp.read(&mut buf[cur..3]) {
-                        Ok(0) => return ReadOutcome::CloseNow,
-                        Ok(m) => {
-                            *len += m as u8;
-                            if (*len >= 1 && buf[0] != 0x16) || (*len >= 2 && buf[1] != 0x03) {
-                                decision = Some(false);
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return ReadOutcome::Ok { eof: false },
-                        Err(_) => return ReadOutcome::CloseNow,
-                    }
-                }
-                if decision.is_none() && *len == 3 {
-                    decision = Some(is_tls_client_hello_prefix(buf));
-                }
+            match Self::probe_pending_tls(tcp, buf, len) {
+                Ok(dec) => dec,
+                Err(()) => return ReadOutcome::CloseNow,
             }
-            decision
         } else {
             None
         };
 
         if let Some(use_tls) = detect_decision {
-            let prev = std::mem::replace(self, ConnStream::Closed);
-            let (tcp, buf, len) = match prev {
-                ConnStream::PendingDetect { tcp, buf, len } => (tcp, buf, len as usize),
-                _ => unreachable!(),
-            };
-            if use_tls {
-                let Some(cfg) = tls_cfg else {
-                    log_warn!("ingest {}: TLS detected but server has no TLS config", peer);
-                    return ReadOutcome::CloseNow;
-                };
-                let mut tls = match rustls::ServerConnection::new(Arc::clone(cfg)) {
-                    Ok(c) => Box::new(c),
-                    Err(e) => {
-                        log_warn!("ingest {}: tls init failed: {}", peer, e);
-                        return ReadOutcome::CloseNow;
-                    }
-                };
-                if len > 0 {
-                    let mut slice = &buf[..len];
-                    if let Err(e) = tls.read_tls(&mut slice) {
-                        log_warn!("ingest {}: tls seed read failed: {}", peer, e);
-                        return ReadOutcome::CloseNow;
-                    }
-                }
-                *self = ConnStream::Tls { tcp, tls, close_sent: false };
-            } else {
-                if len > 0 {
-                    rbuf.extend_from_slice(&buf[..len]);
-                }
-                *self = ConnStream::Plain(tcp);
+            if self.promote_pending_stream(use_tls, rbuf, tls_cfg, peer).is_err() {
+                return ReadOutcome::CloseNow;
             }
         } else if matches!(self, ConnStream::PendingDetect { .. }) {
             return ReadOutcome::Ok { eof: false };
@@ -307,7 +295,9 @@ impl ConnStream {
                         Ok(st) => st,
                         Err(e) => {
                             log_rl!(crate::log::Level::Warn, "ingest {} TLS error: {}", peer, e);
-                            let _ = tls.write_tls(tcp);
+                            if let Err(we) = tls.write_tls(tcp) {
+                                log_rl!(crate::log::Level::Debug, "ingest {} TLS alert flush skipped: {}", peer, we);
+                            }
                             return ReadOutcome::CloseNow;
                         }
                     };
@@ -384,7 +374,7 @@ impl ConnStream {
                 if *wpos >= wbuf.len() && close_after_write && !*close_sent {
                     tls.send_close_notify();
                     *close_sent = true;
-                    let _ = flush_tls_wire(tcp, tls)?;
+                    let _blocked = flush_tls_wire(tcp, tls)?;
                 }
                 Ok(())
             }

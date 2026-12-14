@@ -867,3 +867,56 @@ fn seal_failure_records_internal_event_and_skips_head_of_line() {
 
 
 
+
+#[test]
+fn stale_reconnect_and_backfill_do_not_publish_false_recovery() {
+    let dir = tmpdir("dfx032-replay");
+    let mut s = Store::open(&dir, StoreCfg { startup_grace: 0, ..Default::default() }, T0).unwrap();
+    let id = reg(&mut s, "vm/replay", T0);
+    push(&mut s, id, T0, 1.0, 0, 1).unwrap();
+    reg(&mut s, "vm/replay", T0 + 29);
+    s.tick(T0 + 31);
+    assert_eq!(s.object(id).unwrap().state, ObjState::Stale, "registration cannot extend the sample TTL");
+    assert_eq!(reg(&mut s, "vm/replay", T0 + 40), id);
+    assert_eq!(s.object(id).unwrap().state, ObjState::Stale);
+    assert_eq!(s.loaded(), 0);
+    let (mask, vals) = pack_values(&[Some(7f64.to_bits()), Some(100), Some(1)]);
+    let now = T0 + 60;
+    s.push(id, (T0 + 10) as i64 * 1000, mask, &vals, now).unwrap();
+    assert_eq!(s.object(id).unwrap().state, ObjState::Stale);
+    assert_eq!(s.object(id).unwrap().last_data, T0 + 10);
+    assert!(s.latest(id).is_none());
+    assert!(matches!(s.push(id, T0 as i64 * 1000, mask, &vals, now), Err(PushError::Duplicate)));
+    assert!(matches!(s.push(id, (T0 + 10) as i64 * 1000, mask, &vals, now), Err(PushError::Duplicate)));
+    let evs = s.query_events(T0 as i64 * 1000, now as i64 * 1000, Some(id), 100).unwrap();
+    assert_eq!(evs.iter().filter(|e| e.code == "object.live").count(), 0);
+    push(&mut s, id, now, 5.0, 100, 2).unwrap();
+    assert_eq!(s.object(id).unwrap().state, ObjState::Live);
+    let (t, vals) = s.latest(id).unwrap();
+    assert_eq!((t, vals[0]), (now, 5.0));
+    assert!(vals[1].is_nan(), "a lost counter interval is unknown, not zero throughput");
+    let raw = s.query_series(id, &[], T0, now, 100, Some(0), now).unwrap();
+    assert_eq!(raw.t, vec![T0, T0 + 10, now], "history kept once, gap not filled with zeros");
+    let evs = s.query_events(T0 as i64 * 1000, now as i64 * 1000, Some(id), 100).unwrap();
+    assert_eq!(evs.iter().filter(|e| e.code == "object.live").count(), 1);
+
+    s.tick(now + 40);
+    s.push(id, (now + 40) as i64 * 1000, 0, &[], now + 40).unwrap();
+    s.tick(now + 41);
+    assert_eq!(s.object(id).unwrap().state_since, now + 40);
+    assert_eq!(s.object(id).unwrap().state, ObjState::Stale, "empty sample cannot end an outage");
+    assert_eq!(s.loaded(), 0, "idle stale objects must release memory again");
+}
+
+#[test]
+fn rollback_never_relabels_a_future_value_as_a_current_sample() {
+    let dir = tmpdir("dfx032-rollback");
+    let mut s = Store::open(&dir, StoreCfg::default(), T0 + 60).unwrap();
+    let id = reg(&mut s, "vm/future", T0 + 60);
+    push(&mut s, id, T0 + 60, 91.0, 1, 2).unwrap();
+    s.tick(T0);
+    assert!(s.latest(id).is_none());
+    assert_eq!(s.object(id).unwrap().last_data, 0);
+    push(&mut s, id, T0, 15.0, 2, 1).unwrap();
+    assert_eq!(s.latest(id).unwrap().1[0], 15.0);
+}

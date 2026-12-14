@@ -82,6 +82,9 @@ impl LiveObj {
     fn clamp_future_ts(&mut self, anchor: u32) {
         if self.last_ts > anchor {
             self.last_ts = anchor;
+            // The anchor is a deduplication watermark, not a real observation.
+            self.latest.clear();
+            self.prev_state.fill(None);
         }
         for c in &mut self.ctr {
             if matches!(*c, Some((_, pt)) if pt > anchor) {
@@ -329,7 +332,7 @@ fn remove_file_tracked(path: &Path, usage: &DiskUsage) {
     }
 }
 
-fn decode_wire_row(o: &mut LiveObj, ts: u32, mask: u64, values: &[u64]) -> Vec<f64> {
+fn decode_wire_row(o: &mut LiveObj, ts: u32, mask: u64, values: &[u64], ttl: u32) -> Vec<f64> {
     let nf = o.kinds.len();
     let mut row = vec![f64::NAN; nf];
     let mut vi = 0usize;
@@ -348,7 +351,8 @@ fn decode_wire_row(o: &mut LiveObj, ts: u32, mask: u64, values: &[u64]) -> Vec<f
             }
             Kind::Counter => {
                 if let Some((pv, pt)) = o.ctr[i] {
-                    if ts > pt {
+                    // DFX-032: a missing interval beyond TTL has no observable rate.
+                    if ts > pt && ts - pt <= ttl {
                         let delta = if raw >= pv { raw - pv } else { raw };
                         *out = delta as f64 / (ts - pt) as f64;
                     }
@@ -688,6 +692,9 @@ impl Store {
     }
 
     pub fn latest(&self, id: u64) -> Option<(u32, &[f64])> {
+        if self.reg.get(id)?.state != ObjState::Live {
+            return None;
+        }
         let o = self.live.get(&id)?;
         if o.last_ts == 0 || o.latest.is_empty() {
             return None;
@@ -747,7 +754,7 @@ impl Store {
                 .map(|m| m.schema.fingerprint() == schema.fingerprint() && m.interval == interval)
                 .unwrap_or(false);
             if same {
-                return self.refresh_existing_object(id, key, schema, ttl, attrs, source, host, now);
+                return self.refresh_existing_object(id, schema, ttl, attrs, source, host, now);
             }
             if !self.enforce_disk_budget(now, true) {
                 self.stats.io_errors += 1;
@@ -795,7 +802,6 @@ impl Store {
     fn refresh_existing_object(
         &mut self,
         id: u64,
-        key: &str,
         schema: &Schema,
         ttl: u32,
         attrs: &[(String, String)],
@@ -803,21 +809,21 @@ impl Store {
         host: &str,
         now: u32,
     ) -> Result<u64, StoreError> {
-        let mut came_back = false;
+        let mut stale = false;
         let mut changed = false;
         let mut host_changed = false;
         if let Some(m) = self.reg.get_mut(id) {
             let old_attr_host = m.attr("host");
             let new_attr_host = attrs.iter().find(|(k, _)| k == "host").map(|(_, v)| v.as_str());
             host_changed = m.host != host || old_attr_host != new_attr_host;
-            came_back = m.state != ObjState::Live;
-            changed = came_back
-                || m.attrs.as_slice() != attrs
+            // DFX-032: reconnecting SDKs register before replaying their backlog.
+            // Only a fresh, accepted sample may renew the TTL or end an outage.
+            stale = m.state == ObjState::Stale;
+            changed = m.attrs.as_slice() != attrs
                 || m.schema != *schema
                 || m.ttl != ttl
                 || m.source != source
                 || m.host != host;
-            m.last_seen = now;
             if changed {
                 m.attrs = attrs.to_vec();
                 m.schema = schema.clone();
@@ -825,16 +831,9 @@ impl Store {
                 m.source = source.to_string();
                 m.host = host.to_string();
             }
-            if came_back {
-                m.state = ObjState::Live;
-                m.state_since = now;
-            }
         }
         if changed {
             self.reg.persist(id)?;
-        }
-        if came_back {
-            self.emit(id, 0, "object.live", format!("{} is back", key), now);
         }
         if let Some(o) = self.live.get_mut(&id) {
             o.apply_schema(schema);
@@ -842,7 +841,7 @@ impl Store {
                 // OT-S23（§2.2）：对象上报主机切换（如 VM 热迁移交接）时重置累计量差分基线，防止跨进程假尖峰。
                 o.ctr.fill(None);
             }
-        } else {
+        } else if !stale {
             self.ensure_loaded(id, now)?;
         }
         Ok(id)
@@ -931,10 +930,12 @@ impl Store {
             }
         }
 
+        let ttl = self.reg.get(id).ok_or(PushError::UnknownObject)?.ttl;
         let mut transitions: Vec<(usize, u32, u32)> = Vec::new();
         let mut finished: Option<(BurstOpen, bool)> = None;
         let mut shed_in_mem = false;
         let ts;
+        let fresh;
         {
             let cfg = &self.cfg;
             let o = match self.live.get_mut(&id) {
@@ -969,7 +970,7 @@ impl Store {
                 return Err(PushError::OutOfRange);
             }
 
-            let row = decode_wire_row(o, ts, mask, values);
+            let row = decode_wire_row(o, ts, mask, values, ttl);
             let changed = track_states(&mut o.prev_state, &row, &o.kinds, Some(&mut transitions));
 
             for k in 0..o.accs.len() {
@@ -993,7 +994,12 @@ impl Store {
                 finished = update_burst_detector(o, ts, &row, &cfg.detect);
             }
 
-            o.latest = row.clone();
+            fresh = mask != 0 && now.saturating_sub(ts) <= ttl;
+            if fresh {
+                o.latest.clone_from(&row);
+            } else {
+                o.latest.clear();
+            }
             o.pending.push((ts, row));
             o.last_ts = ts;
             let cap = (o.raw_span / step.max(1)).max(16).min(MAX_PENDING_CAP as u32) as usize;
@@ -1006,7 +1012,7 @@ impl Store {
         if shed_in_mem {
             self.dropped_in_round = true;
         }
-        self.record_post_push(id, ts, now, transitions, finished);
+        self.record_post_push(id, ts, now, fresh, transitions, finished);
         Ok(())
     }
 
@@ -1015,6 +1021,7 @@ impl Store {
         id: u64,
         ts: u32,
         now: u32,
+        fresh: bool,
         transitions: Vec<(usize, u32, u32)>,
         finished: Option<(BurstOpen, bool)>,
     ) {
@@ -1027,12 +1034,15 @@ impl Store {
                 self.last_tick_now = ts;
             }
         }
+        let mut resumed = false;
         if let Some(m) = self.reg.get_mut(id) {
-            m.last_seen = now;
             m.last_data = ts;
+            if fresh {
+                m.last_seen = ts.min(now);
+                resumed = m.state == ObjState::Stale;
+            }
         }
-        let was_stale = matches!(self.reg.get(id), Some(m) if m.state == ObjState::Stale);
-        if was_stale {
+        if resumed {
             self.set_state(id, ObjState::Live, now);
             self.emit(id, 0, "object.live", "data resumed".to_string(), now);
         }
@@ -1193,7 +1203,7 @@ impl Store {
                 o.clamp_future_ts(anchor);
                 if let Some(m) = self.reg.get_mut(*id) {
                     if m.last_data > anchor {
-                        m.last_data = anchor;
+                        m.last_data = 0;
                     }
                 }
             }
@@ -1265,6 +1275,9 @@ impl Store {
                 ObjState::Stale => {
                     if now.saturating_sub(m.state_since) > self.cfg.retire_after {
                         retire.push(m.id);
+                    } else if self.live.contains_key(&m.id) {
+                        // Backfill and rejected duplicate rows can reload a stale object.
+                        stale.push(m.id);
                     }
                 }
                 ObjState::Retired => {
@@ -1282,8 +1295,10 @@ impl Store {
             if self.unload(id, now).is_err() {
                 self.stats.io_errors += 1;
             }
-            self.set_state(id, ObjState::Stale, now);
-            self.emit(id, 1, "object.stale", "no data within ttl".to_string(), now);
+            if matches!(self.reg.get(id), Some(m) if m.state == ObjState::Live) {
+                self.set_state(id, ObjState::Stale, now);
+                self.emit(id, 1, "object.stale", "no data within ttl".to_string(), now);
+            }
         }
         for id in retire {
             if self.retire(id, now, "stale for too long").is_err() {

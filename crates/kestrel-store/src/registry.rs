@@ -63,7 +63,7 @@ pub struct ObjMeta {
     pub created: u32,
     pub state: ObjState,
     pub state_since: u32,
-    /// 最近一次收到数据或注册的时间。只在内存里，启动时取启动时间。
+    /// 最近有效样本时间，不超过接收时间。首次注册或冷启动时初始化，重连注册不续期。
     pub last_seen: u32,
     /// 最新一个数据点的时间。只在内存里，对象加载时从文件恢复。
     pub last_data: u32,

@@ -275,7 +275,7 @@ fn objects(store: &Store, req: &Request) -> Vec<u8> {
     response(200, &json::obj(&[("total", json::int(total)), ("objects", json::arr(&items))]))
 }
 
-fn latest(store: &Store, req: &Request) -> Vec<u8> {
+fn latest(store: &Store, req: &Request, now: u32) -> Vec<u8> {
     let field = match req.get("field") {
         Some(f) => f,
         None => return fail(400, "need field"),
@@ -296,7 +296,8 @@ fn latest(store: &Store, req: &Request) -> Vec<u8> {
         };
         if let Some((t, vals)) = store.latest(m.id) {
             let v = vals[idx];
-            if !v.is_nan() {
+            // Do not show expired data during startup grace or between ticks.
+            if now.saturating_sub(t) <= m.ttl && !v.is_nan() {
                 rows.push((v, t, m));
             }
         }
@@ -550,7 +551,7 @@ pub fn handle(store: &mut Store, info: &ServerInfo, req: &Request, now: u32) -> 
     };
     match req.path.as_str() {
         "/api/v1/objects" => Reply::Now(objects(store, req)),
-        "/api/v1/latest" => Reply::Now(latest(store, req)),
+        "/api/v1/latest" => Reply::Now(latest(store, req, now)),
         "/api/v1/series" => later(series(store, req, now)),
         "/api/v1/bursts" => later(bursts(store, req, now)),
         "/api/v1/events" => later(events(store, req, now)),
@@ -574,6 +575,22 @@ mod tests {
         assert_eq!(r.get("fields"), Some("cpu,mem"));
         assert_eq!(r.get("x"), Some(""));
         assert_eq!(r.get("nope"), None);
+    }
+
+    #[test]
+    fn latest_filters_expired_rows_before_the_next_tick() {
+        use kestrel_proto::{FieldDef, Schema};
+        let dir = std::env::temp_dir().join(format!("kst-http-ttl-{}", std::process::id()));
+        let mut store = Store::open(&dir, Default::default(), 1000).unwrap();
+        let schema = Schema::new("host", vec![FieldDef::gauge("cpu", "%")]);
+        let id = store.register("host/a", &schema, 10, 30, &[], "test", "n1", 1000).unwrap();
+        store.push(id, 1000000, 1, &[0f64.to_bits()], 1000).unwrap();
+        let req = parse_request(b"GET /api/v1/latest?field=cpu HTTP/1.1\r\n\r\n").unwrap().unwrap();
+        let body = |now| String::from_utf8(latest(&store, &req, now)).unwrap();
+        assert!(body(1030).contains("host/a"), "a real zero is still valid at the TTL boundary");
+        assert!(!body(1031).contains("host/a"), "stale value must not rank as zero");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
